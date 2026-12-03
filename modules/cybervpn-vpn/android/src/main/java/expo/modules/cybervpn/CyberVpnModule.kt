@@ -3,10 +3,14 @@ package expo.modules.cybervpn
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.net.VpnService
+import android.net.Uri
 import android.provider.Settings
 import androidx.core.content.ContextCompat
 import org.json.JSONArray
+import java.io.File
 import expo.modules.kotlin.activityresult.AppContextActivityResultContract
 import expo.modules.kotlin.activityresult.AppContextActivityResultLauncher
 import expo.modules.kotlin.functions.Coroutine
@@ -51,6 +55,25 @@ class CyberVpnModule : Module() {
 
       val serviceIntent = Intent(context, CyberVpnService::class.java)
         .setAction(CyberVpnService.ACTION_CONNECT)
+        .putExtra(CyberVpnService.EXTRA_CONFIG_URI, configUri)
+        .putStringArrayListExtra(CyberVpnService.EXTRA_BYPASS_DOMAINS, ArrayList(normalizedDomains))
+        .putExtra(CyberVpnService.EXTRA_DNS_TRANSPORT, normalizedDns.first)
+        .putStringArrayListExtra(CyberVpnService.EXTRA_DNS_SERVERS, ArrayList(normalizedDns.second))
+      ContextCompat.startForegroundService(context, serviceIntent)
+      readStatus(context)
+    }
+
+    AsyncFunction("replaceConnection") Coroutine { configUri: String, bypassDomains: List<String>, dnsTransport: String, dnsServers: List<String> ->
+      val context = requireNotNull(appContext.reactContext) { "Приложение уже закрыто" }
+      require(configUri.startsWith("hy2://") || configUri.startsWith("hysteria2://")) { "Новый ключ не является ссылкой Hysteria2" }
+      val normalizedDomains = NoToVpnDomains.normalize(bypassDomains)
+      val normalizedDns = VpnDnsSettings.normalize(dnsTransport, dnsServers)
+      if (VpnService.prepare(context) != null) {
+        val approved = permissionLauncher.launch(configUri)
+        if (!approved) throw IllegalStateException("Разрешение на VPN-подключение не выдано")
+      }
+      val serviceIntent = Intent(context, CyberVpnService::class.java)
+        .setAction(CyberVpnService.ACTION_RECONNECT)
         .putExtra(CyberVpnService.EXTRA_CONFIG_URI, configUri)
         .putStringArrayListExtra(CyberVpnService.EXTRA_BYPASS_DOMAINS, ArrayList(normalizedDomains))
         .putExtra(CyberVpnService.EXTRA_DNS_TRANSPORT, normalizedDns.first)
@@ -106,6 +129,21 @@ class CyberVpnModule : Module() {
           mapOf(
             "packageName" to packageName,
             "label" to info.loadLabel(context.packageManager).toString(),
+            "iconUri" to runCatching {
+              val updated = info.activityInfo.applicationInfo?.sourceDir?.let(::File)?.lastModified() ?: 0L
+              val iconDir = File(context.cacheDir, "vpn-app-icons").apply { mkdirs() }
+              val iconFile = File(iconDir, "${packageName.replace('.', '_')}-$updated.png")
+              if (!iconFile.isFile) {
+                val size = 96
+                val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+                val drawable = info.loadIcon(context.packageManager)
+                drawable.setBounds(0, 0, size, size)
+                drawable.draw(Canvas(bitmap))
+                iconFile.outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
+                bitmap.recycle()
+              }
+              Uri.fromFile(iconFile).toString()
+            }.getOrNull(),
           )
         }
         .distinctBy { it["packageName"] }
@@ -178,6 +216,12 @@ class CyberVpnModule : Module() {
 
     Function("getLiveConnections") {
       CyberVpnService.runningInstance?.getLiveConnections().orEmpty()
+    }
+
+    Function("getTrafficStats") {
+      CyberVpnService.runningInstance?.currentTrafficStats()?.let { stats ->
+        mapOf("txBytes" to stats.txBytes, "rxBytes" to stats.rxBytes)
+      }
     }
   }
 

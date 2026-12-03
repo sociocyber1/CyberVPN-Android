@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ActivityIndicator, Alert, Animated, Easing, Image, Modal, Platform, Pressable, ScrollView, StyleSheet, Switch, Text, TextInput, View } from "react-native";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import { useFonts } from "expo-font";
@@ -7,13 +7,17 @@ import * as Clipboard from "expo-clipboard";
 import * as Linking from "expo-linking";
 import { ScreenContainer } from "@/components/screen-container";
 import { readCachedConfigs, refreshConfigs, type ServerConfig } from "@/lib/config-feed";
-import { connectVpn, disconnectVpn, readVpnStatus, type VpnState } from "@/lib/vpn-native";
+import { connectVpn, disconnectVpn, readTrafficStats, readVpnStatus, replaceVpnConnection, type VpnState } from "@/lib/vpn-native";
+import { createLowSpeedMonitor, observeTraffic } from "@/lib/low-speed-watch";
 import { DEFAULT_NO_TO_VPN_SETTINGS, MAX_NO_TO_VPN_RULES, loadNoToVpnSettings, parseDomainSuffixes, parseNoToVpnSites, saveNoToVpnSettings } from "@/lib/no-to-vpn";
 import { DEFAULT_VPN_DNS_SETTINGS, loadVpnDnsSettings, parseVpnDnsServers, saveVpnDnsSettings, type VpnDnsTransport } from "@/lib/dns-settings";
 import { PUBLIC_DNS_PRESETS } from "@/lib/dns-presets";
 import { noToVpnStyles } from "@/lib/no-to-vpn-styles";
 import { BANK_CARD_NUMBER, CYBERCORD_REPOSITORY_URL, ORGANIZATION_NAME, PROJECT_YOUTUBE_URL, SOCIOCYBERNEERING_VIDEO_URL, copyBankCardNumber, openSupportDestination } from "@/lib/support-info";
 import { VpnPlanet } from "@/components/vpn-planet";
+import { CameraView, useCameraPermissions } from "expo-camera";
+import QRCode from "react-native-qrcode-svg";
+import { getClientUserId, normalizeClientKey, provisionClient, readStoredClientKey, storeClientKey } from "@/lib/client-provisioning";
 
 const COLORS = { bg: "#F4F8FC", ink: "#101D2D", muted: "#708095", blue: "#2386F4", pale: "#E7F2FF", line: "#E3EAF2", white: "#FFFFFF", green: "#198754" };
 
@@ -40,6 +44,16 @@ export default function HomeScreen() {
   const [vpnDnsBusy, setVpnDnsBusy] = useState(false);
   const [vpnDnsError, setVpnDnsError] = useState<string | null>(null);
   const [vpnDnsNotice, setVpnDnsNotice] = useState<string | null>(null);
+  const [clientKey, setClientKey] = useState<string | null>(null);
+  const [clientUserId, setClientUserId] = useState<string | null>(null);
+  const [clientBusy, setClientBusy] = useState(false);
+  const [clientNotice, setClientNotice] = useState<string | null>(null);
+  const [qrVisible, setQrVisible] = useState(false);
+  const [scanVisible, setScanVisible] = useState(false);
+  const [scanHandled, setScanHandled] = useState(false);
+  const autoRefreshInFlight = useRef(false);
+  const lastAutoRefreshAt = useRef(0);
+  const [cameraPermission, requestCameraPermission] = useCameraPermissions();
   const [noToVpnInput, setNoToVpnInput] = useState(DEFAULT_NO_TO_VPN_SETTINGS.suffixes.join(", "));
   const [noToVpnSiteInput, setNoToVpnSiteInput] = useState(DEFAULT_NO_TO_VPN_SETTINGS.sites.join(", "));
   const [noToVpnLoaded, setNoToVpnLoaded] = useState(false);
@@ -110,7 +124,116 @@ export default function HomeScreen() {
     });
     return () => { active = false; };
   }, []);
+  useEffect(() => {
+    if (Platform.OS !== "android") return;
+    let active = true;
+    void Promise.all([getClientUserId(), readStoredClientKey()]).then(([id, key]) => {
+      if (!active) return;
+      setClientUserId(id); setClientKey(key);
+      if (!key) void provisionClient("create").then((client) => {
+        if (active) { setClientUserId(client.userId); setClientKey(client.key); setClientNotice("Персональный ключ получен."); }
+      }).catch((error) => { if (active) setClientNotice(error instanceof Error ? error.message : "Не удалось получить ключ."); });
+    }).catch(() => { if (active) setClientNotice("Не удалось подготовить идентификатор клиента."); });
+    return () => { active = false; };
+  }, []);
   const currentServer = useMemo(() => servers.find((server) => server.id === selected), [servers, selected]);
+
+  const renewAndReconnectClient = useCallback(async (reason: string, automatic: boolean) => {
+    const now = Date.now();
+    if (autoRefreshInFlight.current) return;
+    if (automatic && now - lastAutoRefreshAt.current < 10 * 60 * 1000) {
+      setClientNotice("Автообновление ключа уже выполнялось недавно; новый запрос отложен, чтобы не создавать цикл.");
+      return;
+    }
+    autoRefreshInFlight.current = true;
+    if (automatic) lastAutoRefreshAt.current = now;
+    setClientBusy(true);
+    setClientNotice(reason);
+    try {
+      const client = await provisionClient("recreate");
+      setClientUserId(client.userId);
+      setClientKey(client.key);
+      if (["connected", "reconnecting", "error"].includes(vpnState)) {
+        const dns = await loadVpnDnsSettings();
+        const domains = noToVpnSettings.enabled ? [...noToVpnSettings.suffixes, ...noToVpnSettings.sites] : [];
+        await replaceVpnConnection(client.key, domains, dns);
+        setVpnState("reconnecting");
+      }
+      setClientNotice(`Персональный ключ обновлён${client.serverId === "sakuracraft" ? " через резервный сервер" : ""}; переподключаемся.`);
+    } catch (error) {
+      setClientNotice(error instanceof Error ? error.message : "Не удалось обновить ключ и переподключиться.");
+    } finally {
+      autoRefreshInFlight.current = false;
+      setClientBusy(false);
+    }
+  }, [noToVpnSettings, vpnState]);
+
+  useEffect(() => {
+    if (Platform.OS !== "android" || vpnState !== "connected" || !clientKey) return;
+    const monitor = createLowSpeedMonitor();
+    let active = true;
+    let reading = false;
+    const timer = setInterval(() => {
+      if (reading || autoRefreshInFlight.current) return;
+      reading = true;
+      void readTrafficStats().then((sample) => {
+        if (!active) return;
+        if (!sample) return;
+        const decision = observeTraffic(monitor, sample, Date.now());
+        if (decision.shouldRecreate) {
+          void renewAndReconnectClient("Скорость входящего трафика ниже 50 КБ/с более 20 секунд при активной передаче. Запрашиваем новый ключ…", true);
+        }
+      }).catch(() => { /* Sampling errors must never trigger a key rotation. */ }).finally(() => { reading = false; });
+    }, 1000);
+    return () => { active = false; clearInterval(timer); };
+  }, [vpnState, clientKey, renewAndReconnectClient]);
+
+  useEffect(() => {
+    if (Platform.OS === "android" && vpnState === "error" && clientKey) {
+      const timer = setTimeout(() => {
+        void renewAndReconnectClient("Подключение не установлено. Один раз запрашиваем новый персональный ключ…", true);
+      }, 0);
+      return () => clearTimeout(timer);
+    }
+  }, [vpnState, clientKey, renewAndReconnectClient]);
+
+  const requestProvision = async (action: "create" | "recreate") => {
+    if (action === "recreate") {
+      await renewAndReconnectClient("Создаём замену персонального ключа…", false);
+      return;
+    }
+    setClientBusy(true);
+    try {
+      const client = await provisionClient(action);
+      setClientUserId(client.userId); setClientKey(client.key);
+      setClientNotice(`Ключ получен (${client.serverId === "sakuracraft" ? "резервный сервер" : "основной сервер"}).`);
+    } catch (error) { setClientNotice(error instanceof Error ? error.message : "Не удалось получить ключ."); }
+    finally { setClientBusy(false); }
+  };
+
+  const pasteClientKey = async () => {
+    try {
+      const key = normalizeClientKey(await Clipboard.getStringAsync());
+      if (!key) throw new Error("В буфере нет ссылки hy2:// или hysteria2://.");
+      setClientKey(await storeClientKey(key)); setClientNotice("Ключ сохранён в защищённом хранилище.");
+    } catch (error) { setClientNotice(error instanceof Error ? error.message : "Не удалось вставить ключ."); }
+  };
+
+  const openQrScanner = async () => {
+    const permission = cameraPermission?.granted ? cameraPermission : await requestCameraPermission();
+    if (!permission.granted) { setClientNotice("Разрешите камере доступ для сканирования QR-кода."); return; }
+    setScanHandled(false); setScanVisible(true);
+  };
+
+  const acceptScannedKey = async (data: string) => {
+    if (scanHandled) return;
+    setScanHandled(true);
+    try {
+      const key = await storeClientKey(data);
+      setClientKey(key); setClientNotice("Ключ из QR-кода сохранён.");
+    } catch (error) { setClientNotice(error instanceof Error ? error.message : "В QR-коде нет ключа Hysteria2."); }
+    setScanVisible(false);
+  };
 
   const applyVpnDnsSettings = async () => {
     const parsed = parseVpnDnsServers(vpnDnsInput, vpnDns.transport);
@@ -224,7 +347,7 @@ export default function HomeScreen() {
       setNoToVpnInput(parsedSuffixes.suffixes.join(", "));
       setNoToVpnSiteInput(parsedSites.domains.join(", "));
       const dns = await loadVpnDnsSettings();
-      await connectVpn(currentServer.uri, noToVpnSettings.enabled ? [...parsedSuffixes.suffixes, ...parsedSites.domains] : [], dns);
+      await connectVpn(clientKey ?? currentServer.uri, noToVpnSettings.enabled ? [...parsedSuffixes.suffixes, ...parsedSites.domains] : [], dns);
     }
     catch (error) {
       const message = error instanceof Error ? error.message : "Проверьте конфигурацию и повторите попытку.";
@@ -279,7 +402,7 @@ export default function HomeScreen() {
     <ScreenContainer containerClassName="bg-[#F4F8FC]">
       <ScrollView contentContainerStyle={styles.content} showsVerticalScrollIndicator={false}>
         <View style={styles.topRow}>
-          <View style={[styles.brandMark, { width: 48, height: 48, backgroundColor: "transparent" }]}><Image source={require("../../assets/images/icon.png")} style={{ width: 48, height: 48 }} resizeMode="contain" accessible={false} /></View>
+          <View style={[styles.brandMark, { width: 56, height: 56, backgroundColor: "transparent" }]}><Image source={require("../../assets/images/icon.png")} style={{ width: 56, height: 56 }} resizeMode="contain" accessible={false} /></View>
           <View style={{ flex: 1, minWidth: 0 }}>
             <Text style={styles.brand}>CyberVPN</Text>
             <Text numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.78} style={{ color: "#34445A", fontFamily: brandFontLoaded ? "LatinModernSans" : undefined, fontSize: 9, letterSpacing: 1.5, lineHeight: 13, marginTop: 1 }}>SocioCyberneering Inc.</Text>
@@ -308,6 +431,17 @@ export default function HomeScreen() {
           <View style={{ flex: 1 }}><Text style={styles.serverName}>{currentServer?.name ?? (refreshing ? "Загружаем список…" : "Нет доступных серверов")}</Text><Text style={styles.serverDetail}>{currentServer ? `#${String(servers.findIndex((server) => server.id === currentServer.id) + 1).padStart(2, "0")} · ` : ""}{servers.length} {servers.length === 1 ? "сервер" : "серверов"} · Hysteria2</Text></View>
           {refreshing ? <ActivityIndicator color={COLORS.blue} /> : <MaterialCommunityIcons name="chevron-right" size={23} color={COLORS.muted} />}
         </Pressable>
+        <View style={[styles.supportCard, { marginTop: 10, padding: 13 }]}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}><MaterialCommunityIcons name="key-chain-variant" size={19} color={COLORS.blue} /><Text style={[styles.sectionTitle, { flex: 1, fontSize: 14 }]}>Персональный ключ Hysteria2</Text>{clientBusy ? <ActivityIndicator color={COLORS.blue} size="small" /> : null}</View>
+          <Text style={styles.serverDetail}>{clientKey ? `USER_ID: ${clientUserId ?? "…"} · ключ сохранён` : "Персональный ключ загружается через API CyberVPN."}</Text>
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 7, marginTop: 9 }}>
+            <Pressable onPress={() => void requestProvision(clientKey ? "recreate" : "create")} disabled={clientBusy} style={{ paddingVertical: 7, paddingHorizontal: 10, backgroundColor: COLORS.pale, borderRadius: 9 }}><Text style={{ color: COLORS.blue, fontWeight: "700", fontSize: 11 }}>{clientKey ? "Новый ключ" : "Повторить"}</Text></Pressable>
+            <Pressable onPress={() => void pasteClientKey()} style={{ paddingVertical: 7, paddingHorizontal: 10, backgroundColor: COLORS.pale, borderRadius: 9 }}><Text style={{ color: COLORS.blue, fontWeight: "700", fontSize: 11 }}>Вставить</Text></Pressable>
+            <Pressable onPress={() => void openQrScanner()} style={{ paddingVertical: 7, paddingHorizontal: 10, backgroundColor: COLORS.pale, borderRadius: 9 }}><Text style={{ color: COLORS.blue, fontWeight: "700", fontSize: 11 }}>Сканировать QR</Text></Pressable>
+            {clientKey ? <Pressable onPress={() => setQrVisible(true)} style={{ paddingVertical: 7, paddingHorizontal: 10, backgroundColor: COLORS.pale, borderRadius: 9 }}><Text style={{ color: COLORS.blue, fontWeight: "700", fontSize: 11 }}>Показать QR</Text></Pressable> : null}
+          </View>
+          {clientNotice ? <Text style={[styles.footnote, { marginTop: 6 }]}>{clientNotice}</Text> : null}
+        </View>
         <Text style={styles.feedNote}>{feedError ? "Не удалось проверить README. Показан сохранённый список, если он есть." : updatedAt ? `Список проверен ${updatedAt.toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" })}` : "Источник: sociocyber1/txt · README.md"}</Text>
 
         <Pressable onPress={() => { setSupportNotice(null); setSupportVisible(true); }} style={styles.supportCard} accessibilityRole="button">
@@ -451,6 +585,12 @@ export default function HomeScreen() {
         </View>
       </Modal>
 
+      <Modal visible={qrVisible} transparent animationType="fade" onRequestClose={() => setQrVisible(false)}>
+        <View style={styles.pickerScrim}><Pressable style={StyleSheet.absoluteFill} onPress={() => setQrVisible(false)} /><View style={{ backgroundColor: COLORS.white, borderRadius: 20, padding: 24, alignItems: "center", gap: 14, marginHorizontal: 20 }}><Text style={styles.sheetTitle}>QR-ключ Hysteria2</Text><Text style={styles.serverDetail}>Код создан локально на устройстве.</Text>{clientKey ? <QRCode value={clientKey} size={220} backgroundColor="white" color="#101D2D" /> : null}<Pressable onPress={() => setQrVisible(false)} style={styles.actionSecondary}><Text style={styles.actionSecondaryText}>Закрыть</Text></Pressable></View></View>
+      </Modal>
+      <Modal visible={scanVisible} animationType="slide" onRequestClose={() => setScanVisible(false)}>
+        <View style={{ flex: 1, backgroundColor: "#0B1018" }}><CameraView style={{ flex: 1 }} facing="back" barcodeScannerSettings={{ barcodeTypes: ["qr"] }} onBarcodeScanned={({ data }) => void acceptScannedKey(data)} /><Pressable onPress={() => setScanVisible(false)} style={{ padding: 18, alignItems: "center" }}><Text style={{ color: "white", fontWeight: "700" }}>Закрыть сканер</Text></Pressable></View>
+      </Modal>
       <Modal visible={supportVisible} transparent animationType="fade" onRequestClose={() => setSupportVisible(false)}>
         <Pressable style={styles.scrim} onPress={() => setSupportVisible(false)}>
           <Pressable style={styles.sheet} onPress={(event) => event.stopPropagation()}>

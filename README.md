@@ -5,12 +5,15 @@ CyberVPN is a Russian-language Android VPN client built with Expo/React Native a
 <p align="center">
   <img src="docs/images/app-icon.png" alt="CyberVPN app icon" width="112" />
 </p>
-<p align="center"><strong>Simple controls · Hysteria2 · configurable DNS and routing</strong></p>
-<p align="center">
-  <img src="docs/images/app-home-preview.png" alt="CyberVPN home screen preview" width="320" />
-</p>
+<p align="center"><strong>Personal Hysteria2 keys · per-app firewall · configurable DNS and routing</strong></p>
 
-> The image above is a mobile-sized interface preview, not a capture from an installed Android device. A successful APK build verifies packaging, but VPN routing should still be tested on the target device and network.
+### Screenshots — Web Preview
+
+These are mobile-sized captures of the **Web Preview**, not screenshots from an installed Android device. Preview has no loaded server list in this environment; it does not demonstrate VPN connectivity, camera scanning, Android firewall behavior, or live tunnel flows. Those require a successful APK build and testing on Android.
+
+| VPN | Firewall | Connections |
+|---|---|---|
+| ![VPN screen — Web Preview, disconnected](docs/images/home-web-preview.png) | ![Firewall screen — Web Preview; app list unavailable in web mode](docs/images/firewall-web-preview.png) | ![Connections screen — Web Preview, tunnel disconnected](docs/images/connections-web-preview.png) |
 
 ## Interface demo
 
@@ -20,7 +23,7 @@ This short clip uses screenshots from the mobile Preview to show the VPN, Firewa
 
 ## Download and install
 
-1. Open the [latest GitHub Release](https://github.com/sociocyber1/CyberVPN-Android/releases/latest) and download **`CyberVPN.apk`**.
+1. Open the [latest GitHub Release](https://github.com/sociocyber1/CyberVPN/releases/latest) and download **`CyberVPN.apk`** when it is attached to the release.
 2. On the Android device, open the downloaded APK. If Android asks, allow the browser or file manager to install unknown apps, then retry the installer.
 3. Open CyberVPN, choose a server, and tap **Подключиться к VPN** (Connect to VPN).
 4. Accept Android's system VPN connection request. Android displays the active VPN key/status icon while the tunnel is running.
@@ -37,6 +40,10 @@ To upgrade, install the APK from the newer release over the existing copy. If An
 - Downloads `hy2://` server URIs from the configured [sociocyber1/txt README](https://github.com/sociocyber1/txt/blob/main/README.md) when the app starts and keeps a local cache for fallback when refreshing fails.
 - Shows the connection state reported by the Android service rather than assuming a tap succeeded.
 - Requests VPN consent through Android's system dialog; the user can disconnect from the app at any time except when Android lockdown policy requires an active always-on VPN.
+- On Android, creates a random per-install `USER_ID`, stored in Android SecureStore, and requests a client key through the CyberVPN backend. The backend tries the HTTPS `api.sociocyber.site` endpoint first and `api.sakuracraft.tech` as a fallback. The upstream `X-API-Key` stays server-side and is not packaged in the APK.
+- Stores the personal Hysteria2 URI in SecureStore. The user can replace a key, paste one from the clipboard, scan a QR code, or display the current key as a QR code; displayed QR data is generated locally.
+- While a connected Android session actively transfers bytes, the app measures Hysteria2's native cumulative byte counters. If incoming speed stays below 50 KiB/s for 20 seconds while traffic is still moving, it requests a replacement key and asks the native service to drain and reconnect the tunnel. Idle time is excluded; automatic key refresh is throttled to avoid a repeated failure loop. A connection error also permits one guarded refresh.
+- Provisioning response formats and actual upstream reachability still need confirmation against the provider's documented API or a safe non-mutating check. Create/recreate endpoints are not exercised during build tests because either request can create or alter a server-side account.
 
 ### DNS settings
 
@@ -50,7 +57,7 @@ Rules support exact host names and zone/subdomain matching. The total rule limit
 
 ### VPN Firewall and app exclusions
 
-The Firewall screen lets the user select installed applications for blocking while CyberVPN is active. Android's per-app VPN include/exclude lists alone do not block the excluded app; real blocking requires Android **Always-on VPN** and **Block connections without VPN** (lockdown). Follow the in-app warning and enable these OS settings before relying on the firewall. If the tunnel stops while lockdown is active, Android may block non-VPN traffic by design.
+The Firewall screen lists launchable installed applications with locally cached launcher icons and lets the user select applications for blocking while CyberVPN is active. Android's per-app VPN include/exclude lists alone do not block the excluded app; real blocking requires Android **Always-on VPN** and **Block connections without VPN** (lockdown). Follow the in-app warning and enable these OS settings before relying on the firewall. If the tunnel stops while lockdown is active, Android may block non-VPN traffic by design. The policy code has not yet been validated against real traffic on an Android device; do not rely on it as verified until such a test passes.
 
 A separate per-app **VPN exclusion** option sends selected applications over the ordinary device network instead of the VPN. That traffic exposes the normal network's public address to those applications and their services. It is not the same as firewall blocking.
 
@@ -68,7 +75,7 @@ The Connections screen displays newly observed TCP/UDP flows through the VPN's T
 
 ## Release builds
 
-The [Android release workflow](.github/workflows/android-release.yml) runs when a GitHub Release is published and can also be started manually. It generates the native Android project, builds the Hysteria2 Go AAR and release APK, and calculates a SHA-256 checksum. To build the selected branch without changing a release, run **Actions → Android release APK → Run workflow** and leave `tag_name` blank. To build the selected branch and replace the APK/checksum on an existing release, enter that release's tag (for example, `v1.0.3`); this does not publish a draft release.
+The [Android release workflow](.github/workflows/android-release.yml) runs when a GitHub Release is published and can also be started manually. It generates the native Android project, builds the Hysteria2 Go AAR and release APK, and calculates a SHA-256 checksum. To build the selected branch without changing a release, run **Actions → Android release APK → Run workflow** and leave `tag_name` blank. To build the selected branch and replace the APK/checksum on an existing release, enter that release's tag (for example, `v1.0.4`); this does not publish a draft release.
 
 CI requires a persistent Android PKCS#12 signing keystore. Configure these repository secrets under **Settings → Secrets and variables → Actions**: `CYBERVPN_RELEASE_KEYSTORE_BASE64` (base64-encoded `.p12` file), `CYBERVPN_RELEASE_KEYSTORE_PASSWORD`, `CYBERVPN_RELEASE_KEY_ALIAS`, and `CYBERVPN_RELEASE_KEY_PASSWORD`. The workflow decodes the keystore into the temporary runner directory and fails rather than silently signing with a debug key if any secret is missing. Never commit the keystore, its passwords, or its base64 data. A local build without the release environment variables continues to use the Android debug key and is not suitable for distribution or in-place updates.
 

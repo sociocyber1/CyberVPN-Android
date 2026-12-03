@@ -35,6 +35,19 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.util.concurrent.ConcurrentHashMap
 
+internal fun shouldAllowFirewallFlow(
+  uid: Int,
+  packages: List<String>,
+  ownPackage: String,
+  enabled: Boolean,
+  blockAll: Boolean,
+  blockedPackages: Set<String>,
+): Boolean {
+  if (!enabled) return true
+  if (blockAll) return uid >= 0 && ownPackage in packages
+  return uid >= 0 && packages.none(blockedPackages::contains)
+}
+
 class CyberVpnService : VpnService() {
   private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
   private val hysteriaClient by lazy { HysteriaClientImpl() }
@@ -111,6 +124,29 @@ class CyberVpnService : VpnService() {
         if (connectionJob?.isActive != true) startTunnel(uri, domains, DnsUpstream(DnsTransport.values().first { it.wire == dns.first }, dns.second))
         return START_STICKY
       }
+      ACTION_RECONNECT -> {
+        val uri = intent.getStringExtra(EXTRA_CONFIG_URI)
+        if (uri.isNullOrBlank()) {
+          fail("Не получена новая конфигурация Hysteria2")
+          stopSelf(startId)
+          return START_NOT_STICKY
+        }
+        val domains = try { NoToVpnDomains.normalize(intent.getStringArrayListExtra(EXTRA_BYPASS_DOMAINS).orEmpty()) }
+        catch (error: Throwable) { fail(error.message ?: "Некорректный список исключений NoToVPN"); return START_NOT_STICKY }
+        val dns = try {
+          VpnDnsSettings.normalize(intent.getStringExtra(EXTRA_DNS_TRANSPORT) ?: "udp", intent.getStringArrayListExtra(EXTRA_DNS_SERVERS).orEmpty())
+        } catch (error: Throwable) { fail(error.message ?: "Некорректные настройки DNS"); return START_NOT_STICKY }
+        val upstream = DnsUpstream(DnsTransport.values().first { it.wire == dns.first }, dns.second)
+        startForeground(NOTIFICATION_ID, notification("Обновляем персональный ключ…"))
+        getSharedPreferences(PREFERENCES, MODE_PRIVATE).edit()
+          .putString(KEY_CONFIG_URI, uri)
+          .putString(KEY_BYPASS_DOMAINS, JSONArray(domains).toString())
+          .putString(KEY_DNS_TRANSPORT, dns.first)
+          .putString(KEY_DNS_SERVERS, JSONArray(dns.second).toString())
+          .apply()
+        replaceTunnel(uri, domains, upstream)
+        return START_STICKY
+      }
       else -> return restoreSavedConfiguration(startId)
     }
   }
@@ -154,6 +190,23 @@ class CyberVpnService : VpnService() {
         fail(error.message ?: "Не удалось подключиться к серверу")
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
+      }
+    }
+  }
+
+  private fun replaceTunnel(uri: String, bypassDomains: List<String>, dns: DnsUpstream) {
+    connectionJob?.cancel()
+    setState(STATE_RECONNECTING)
+    connectionJob = serviceScope.launch {
+      try {
+        hysteriaClient.shutdown(DisconnectReason.USER)
+        runCatching { hysteriaClient.stop(DisconnectReason.USER) }
+        connectionJob = null
+        startTunnel(uri, bypassDomains, dns)
+      } catch (error: CancellationException) {
+        throw error
+      } catch (error: Throwable) {
+        fail(error.message ?: "Не удалось заменить ключ Hysteria2")
       }
     }
   }
@@ -298,6 +351,9 @@ class CyberVpnService : VpnService() {
     return enabled
   }
 
+  internal fun currentTrafficStats() =
+    if (hysteriaClient.state.value is ConnectionState.Connected) hysteriaClient.stats() else null
+
   private fun observeFlow(protocol: Int, source: String, sourcePort: Int, destination: String, destinationPort: Int): Boolean {
     val uid = if (protocol == 6 || protocol == 17) runCatching {
       getSystemService(ConnectivityManager::class.java)?.getConnectionOwnerUid(
@@ -323,9 +379,14 @@ class CyberVpnService : VpnService() {
       put("lastSeenMillis", System.currentTimeMillis())
     }
     liveFlows[id] = item
-    val denied = uid >= 0 && ((currentBlockAll && appPackage != this.packageName) ||
-      (currentFirewallEnabled && packages.any(currentBlockedPackages::contains)))
-    return !denied
+    return shouldAllowFirewallFlow(
+      uid = uid,
+      packages = packages,
+      ownPackage = packageName,
+      enabled = currentFirewallEnabled,
+      blockAll = currentBlockAll,
+      blockedPackages = currentBlockedPackages,
+    )
   }
 
   fun getLiveConnections(): List<Map<String, Any>> {
@@ -555,6 +616,7 @@ class CyberVpnService : VpnService() {
       private set
 
     const val ACTION_CONNECT = "expo.modules.cybervpn.CONNECT"
+    const val ACTION_RECONNECT = "expo.modules.cybervpn.RECONNECT"
     const val ACTION_DISCONNECT = "expo.modules.cybervpn.DISCONNECT"
     const val EXTRA_CONFIG_URI = "config_uri"
     const val EXTRA_BYPASS_DOMAINS = "bypass_domains"

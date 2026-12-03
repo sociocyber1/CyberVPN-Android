@@ -3,7 +3,8 @@ import { DEFAULT_VPN_DNS_SETTINGS, type VpnDnsSettings } from "./dns-settings";
 
 export type VpnState = "disconnected" | "connecting" | "connected" | "reconnecting" | "disconnecting" | "error";
 export type VpnStatus = { state: VpnState; error?: string };
-export type InstalledVpnApp = { packageName: string; label: string };
+export type InstalledVpnApp = { packageName: string; label: string; iconUri?: string | null };
+export type TrafficStats = { txBytes: number; rxBytes: number };
 export type FirewallSettings = {
   enabled: boolean;
   blockAll: boolean;
@@ -26,6 +27,7 @@ export type LiveVpnFlow = {
 
 type NativeVpnModule = {
   connect(configUri: string, bypassDomains: string[], dnsTransport: string, dnsServers: string[]): Promise<VpnStatus>;
+  replaceConnection(configUri: string, bypassDomains: string[], dnsTransport: string, dnsServers: string[]): Promise<VpnStatus>;
   setBypassDomains(domains: string[]): Promise<VpnStatus>;
   disconnect(): Promise<VpnStatus>;
   getStatus(): VpnStatus;
@@ -35,6 +37,7 @@ type NativeVpnModule = {
   setExcludedApplications(packages: string[]): Promise<FirewallSettings>;
   openVpnSettings(): Promise<void>;
   getLiveConnections(): Promise<LiveVpnFlow[]>;
+  getTrafficStats(): TrafficStats | null;
 };
 
 let nativeModule: Promise<NativeVpnModule> | undefined;
@@ -48,6 +51,11 @@ async function getNativeModule(): Promise<NativeVpnModule> {
 export async function connectVpn(configUri: string, bypassDomains: string[] = [], dns: VpnDnsSettings = DEFAULT_VPN_DNS_SETTINGS): Promise<void> {
   const module = await getNativeModule();
   await module.connect(configUri, bypassDomains, dns.transport, dns.servers);
+}
+
+export async function replaceVpnConnection(configUri: string, bypassDomains: string[] = [], dns: VpnDnsSettings = DEFAULT_VPN_DNS_SETTINGS): Promise<void> {
+  const module = await getNativeModule();
+  await module.replaceConnection(configUri, bypassDomains, dns.transport, dns.servers);
 }
 
 export async function updateNoToVpnDomains(domains: string[]): Promise<void> {
@@ -94,4 +102,10 @@ export async function openAndroidVpnSettings(): Promise<void> {
 export async function readLiveConnections(): Promise<LiveVpnFlow[]> {
   const module = await getNativeModule();
   return module.getLiveConnections();
+}
+
+export async function readTrafficStats(): Promise<TrafficStats | null> {
+  if (Platform.OS !== "android") return null;
+  const module = await getNativeModule();
+  return module.getTrafficStats();
 }

@@ -62,7 +62,7 @@ const publicRuntime = {
 const config: ExpoConfig = {
   name: env.appName,
   slug: env.appSlug,
-  version: "1.0.3",
+  version: "1.0.4",
   extra: publicRuntime,
   orientation: "portrait",
   icon: "./assets/images/icon.png",
@@ -84,7 +84,7 @@ const config: ExpoConfig = {
     },
     predictiveBackGestureEnabled: false,
     package: env.androidPackage,
-    versionCode: 3,
+    versionCode: 4,
     permissions: ["POST_NOTIFICATIONS"],
     intentFilters: [
       {
@@ -107,6 +107,7 @@ const config: ExpoConfig = {
   },
   plugins: [
     "expo-asset",
+    ["expo-camera", { cameraPermission: "CyberVPN использует камеру только для сканирования QR-ключа." }],
     "./plugins/withAndroidReleaseSigning",
     "expo-router",
     [
