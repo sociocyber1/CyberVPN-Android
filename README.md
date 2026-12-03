@@ -23,7 +23,7 @@ This short clip uses screenshots from the mobile Preview to show the VPN, Firewa
 
 ## Download and install
 
-1. Open the [latest GitHub Release](https://github.com/sociocyber1/CyberVPN/releases/latest) and download **`CyberVPN.apk`** when it is attached to the release.
+1. Open the [latest GitHub Release](https://github.com/sociocyber1/CyberVPN-Android/releases/latest) and download **`CyberVPN.apk`** when it is attached to the release.
 2. On the Android device, open the downloaded APK. If Android asks, allow the browser or file manager to install unknown apps, then retry the installer.
 3. Open CyberVPN, choose a server, and tap **Подключиться к VPN** (Connect to VPN).
 4. Accept Android's system VPN connection request. Android displays the active VPN key/status icon while the tunnel is running.
