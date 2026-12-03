@@ -9,7 +9,7 @@ CyberVPN is a Russian-language Android VPN client built with Expo/React Native a
 
 ### Screenshots — Web Preview
 
-These are mobile-sized captures of the **Web Preview**, not screenshots from an installed Android device. Preview has no loaded server list in this environment; it does not demonstrate VPN connectivity, camera scanning, Android firewall behavior, or live tunnel flows. Those require a successful APK build and testing on Android.
+These are mobile-sized captures of the **Web Preview**, not screenshots from an installed Android device. All three PNG files use the same 390 × 844 px dimensions. Preview has no loaded server list in this environment; it does not demonstrate VPN connectivity, camera scanning, Android firewall behavior, or live tunnel flows. Those require a successful APK build and testing on Android.
 
 | VPN | Firewall | Connections |
 |---|---|---|
