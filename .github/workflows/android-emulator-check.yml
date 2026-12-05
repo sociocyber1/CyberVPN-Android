@@ -178,7 +178,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 scripts/android-emulator-smoke.py --build-probe --sdk "$ANDROID_HOME" --output emulator-build
-          (cd emulator-build && sha256sum CyberVPN-emulator-only.apk CyberVPN-traffic-probe.apk > SHA256SUMS.txt)
+          (cd emulator-build && sha256sum CyberVPN-emulator-only.apk CyberVPN-traffic-probe.apk CyberVPN-hierarchy-probe.apk > SHA256SUMS.txt)
 
       - name: Upload internal emulator APK (not a release asset)
         uses: actions/upload-artifact@v4
@@ -242,10 +242,47 @@ jobs:
           print('Verified emulator source revision: ' + sha)
           PY
 
-      - name: Check out the same source
+      - name: Check out current test harness source
         uses: actions/checkout@v5
         with:
-          ref: ${{ steps.source.outputs.sha }}
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+
+      - name: Reject reuse if application inputs changed
+        env:
+          APK_SOURCE_SHA: ${{ steps.source.outputs.sha }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, re, subprocess
+          from pathlib import Path
+          sha = os.environ['APK_SOURCE_SHA']
+          changed = subprocess.check_output(['git', 'diff', '--no-renames', '--name-only', '-z', sha, 'HEAD'], text=True).split('\0')
+          changed = [name for name in changed if name]
+          # Test/CI/documentation changes may reuse the binary. Any application,
+          # library, native module, dependency or config change requires a rebuild.
+          workflow_path = '.github/workflows/android-emulator-check.yml'
+          allowed_files = {'README.md', 'TODO.md', 'plan.md', 'scripts/android-emulator-smoke.py', workflow_path}
+          allowed_prefixes = ('docs/', 'tests/', 'fastlane/', 'scripts/android-smoke/')
+          forbidden = [name for name in changed if name not in allowed_files and not name.startswith(allowed_prefixes)]
+          if forbidden:
+              raise SystemExit('APK application inputs changed; rebuild required: ' + ', '.join(forbidden))
+          original = subprocess.check_output(['git', 'show', sha + ':' + workflow_path], text=True)
+          current = Path(workflow_path).read_text()
+          def apk_build_inputs(workflow):
+              global_env = re.search(r'^env:\n(.*?)^jobs:\n', workflow, re.M | re.S)
+              native_build = re.search(r'^  build-apk:\n(.*?)^      - name: Build SDK-only HTTPS traffic probe', workflow, re.M | re.S)
+              if not global_env or not native_build:
+                  raise SystemExit('Cannot verify APK workflow build inputs; rebuild required.')
+              # This single CI-only skip condition does not alter generated APK bytes.
+              block = native_build.group(1).replace("    if: ${{ inputs.reuse_build_run_id == '' }}\n", '')
+              return global_env.group(1), block
+          if apk_build_inputs(original) != apk_build_inputs(current):
+              raise SystemExit('APK workflow environment or native build inputs changed; rebuild required.')
+          with open(os.environ['GITHUB_ENV'], 'a') as env:
+              env.write('CYBERVPN_APK_SOURCE_SHA=' + sha + '\n')
+          print('Verified unchanged application inputs; harness revision is recorded separately.')
+          PY
 
       - name: Download internal emulator APK
         uses: actions/download-artifact@v4
@@ -258,6 +295,13 @@ jobs:
       - name: Verify internal APK checksum
         working-directory: emulator-build
         run: sha256sum --check SHA256SUMS.txt
+
+      - name: Build refreshed SDK-only probes for retry harness
+        if: ${{ inputs.reuse_build_run_id != '' }}
+        timeout-minutes: 3
+        run: |
+          python3 scripts/android-emulator-smoke.py --build-probe --sdk "$ANDROID_HOME" --output emulator-build
+          (cd emulator-build && sha256sum CyberVPN-emulator-only.apk CyberVPN-traffic-probe.apk CyberVPN-hierarchy-probe.apk > SHA256SUMS.txt)
 
       - name: Check script helpers without an emulator
         run: python3 scripts/android-emulator-smoke.py --self-test
@@ -319,7 +363,7 @@ jobs:
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -camera-back none -camera-front none -accel on
           # google_apis (not Play Store) is rootable for read-only TUN counters.
-          script: timeout --signal=TERM --kill-after=20s 12m python3 scripts/android-emulator-smoke.py --apk emulator-build/CyberVPN-emulator-only.apk --probe-apk emulator-build/CyberVPN-traffic-probe.apk --serial emulator-5554 --output smoke-artifacts/api-${{ matrix.api-level }} --timeout 600
+          script: timeout --signal=TERM --kill-after=20s 12m python3 scripts/android-emulator-smoke.py --apk emulator-build/CyberVPN-emulator-only.apk --probe-apk emulator-build/CyberVPN-traffic-probe.apk --hierarchy-apk emulator-build/CyberVPN-hierarchy-probe.apk --serial emulator-5554 --output smoke-artifacts/api-${{ matrix.api-level }} --timeout 600
 
       # Never upload raw logcat, raw hierarchy XML, app storage, or QR/key views.
       - name: Upload guarded screenshots and sanitized diagnostics

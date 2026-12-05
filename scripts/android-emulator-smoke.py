@@ -24,6 +24,7 @@ from zipfile import ZipFile
 
 PACKAGE = "space.manus.cybervpn.t076893508326462"
 PROBE_PACKAGE = "space.manus.cybervpn.smokeprobe"
+HIERARCHY_PACKAGE = "space.manus.cybervpn.hierarchyprobe"
 CONNECT = "Подключить VPN"
 DISCONNECT = "Отключить VPN"
 CONNECTED = "ПОДКЛЮЧЕНО"
@@ -190,14 +191,60 @@ public final class ProbeActivity extends Activity {
         run(tools / 'apksigner', 'sign', '--ks', keystore, '--ks-pass', 'pass:android',
             '--key-pass', 'pass:android', '--out', destination, aligned)
         run(tools / 'apksigner', 'verify', destination)
-    print('Built CI-only HTTPS probe using Android SDK tools; no emulator was exercised.')
+
+        # A separate instrumentation package cannot stop the running HTTPS
+        # Activity or CyberVPN. Snapshot stdout stays inside Python memory.
+        hierarchy_source = temp / 'HierarchyInstrumentation.java'
+        hierarchy_source.write_text((Path(__file__).parent / 'android-smoke' / 'HierarchyInstrumentation.java').read_text(), encoding='utf-8')
+        hierarchy_manifest = temp / 'HierarchyManifest.xml'
+        hierarchy_manifest.write_text('''<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="space.manus.cybervpn.hierarchyprobe">
+<uses-sdk android:minSdkVersion="29" android:targetSdkVersion="35"/>
+<application android:label="CyberVPN CI Hierarchy Probe" android:allowBackup="false"/>
+<instrumentation android:name=".HierarchyInstrumentation" android:targetPackage="space.manus.cybervpn.hierarchyprobe" android:functionalTest="true"/>
+</manifest>\n''', encoding='utf-8')
+        hclasses, hdex = temp / 'hierarchy-classes', temp / 'hierarchy-dex'
+        hclasses.mkdir(); hdex.mkdir()
+        run('javac', '-source', '8', '-target', '8', '-classpath', android_jar,
+            '-d', hclasses, hierarchy_source)
+        run(tools / 'd8', '--min-api', '29', '--lib', android_jar, '--output', hdex,
+            *sorted(hclasses.rglob('*.class')))
+        hunsigned, haligned = temp / 'hierarchy-unsigned.apk', temp / 'hierarchy-aligned.apk'
+        run(tools / 'aapt', 'package', '-f', '-M', hierarchy_manifest, '-I', android_jar, '-F', hunsigned)
+        with ZipFile(hunsigned, 'a') as archive:
+            archive.write(hdex / 'classes.dex', 'classes.dex')
+        run(tools / 'zipalign', '-f', '4', hunsigned, haligned)
+        hdestination = output / 'CyberVPN-hierarchy-probe.apk'
+        run(tools / 'apksigner', 'sign', '--ks', keystore, '--ks-pass', 'pass:android',
+            '--key-pass', 'pass:android', '--out', hdestination, haligned)
+        run(tools / 'apksigner', 'verify', hdestination)
+    print('Built CI-only SDK HTTPS and hierarchy probes; no emulator was exercised.')
 
 
 class SmokeFailure(RuntimeError):
     """Messages are authored by this script; never include device output."""
 
 
+def parse_hierarchy(raw):
+    if len(raw) > 1_000_000:
+        raise SmokeFailure("Accessibility snapshot exceeded its safety limit.")
+    if not re.search(rb"(?m)^INSTRUMENTATION_CODE: -1\s*$", raw):
+        raise SmokeFailure("Accessibility instrumentation did not report success.")
+    start = raw.find(b"<?xml")
+    end = raw.find(b"</hierarchy>", max(0, start))
+    if start < 0 or end < 0:
+        raise SmokeFailure("Accessibility snapshot is unavailable; raw output withheld.")
+    try:
+        root = ET.fromstring(raw[start:end + len(b"</hierarchy>")])
+    except ET.ParseError:
+        raise SmokeFailure("Accessibility snapshot was incomplete.") from None
+    if root.tag != "hierarchy" or next(root.iter("node"), None) is None:
+        raise SmokeFailure("Accessibility snapshot has no real nodes.")
+    return root
+
+
 def values(node):
+    if node.get("visible-to-user", "true") == "false":
+        return []
     raw = [node.get(key, "") for key in ("text", "content-desc")]
     aliases = []
     for text in raw:
@@ -291,6 +338,7 @@ class Smoke:
         self.consent_count = 0
         self.device_ready = False
         self.observed_language = None
+        self.hierarchy_failures = 0
 
     def event(self, message):
         # Only static messages and script-authored checkpoint names are accepted.
@@ -316,18 +364,15 @@ class Smoke:
         return proc.stdout
 
     def tree(self):
-        remote = "/sdcard/cybervpn-smoke-ui.xml"
-        # --compressed can drop useful React Native descendants; use the full tree.
-        self.adb("shell", "uiautomator", "dump", remote, timeout=12)
-        raw = self.adb("shell", "cat", remote, timeout=5)
-        self.adb("shell", "rm", "-f", remote, timeout=5, check=False)
-        start = raw.find(b"<?xml")
-        if start < 0:
-            raise SmokeFailure("UI hierarchy is unavailable.")
         try:
-            return ET.fromstring(raw[start:])
-        except ET.ParseError:
-            raise SmokeFailure("UI hierarchy was incomplete.") from None
+            # Real UiAutomation nodes, without waitForIdle on animated UI.
+            # This separate package does not stop the foreground traffic probe.
+            raw = self.adb("shell", "am", "instrument", "-w", "-r",
+                           HIERARCHY_PACKAGE + "/.HierarchyInstrumentation", timeout=12)
+            return parse_hierarchy(raw)
+        except SmokeFailure:
+            self.hierarchy_failures += 1
+            raise
 
     def dismiss_permission(self, root):
         # Never blindly click a generic OK: verify a system VPN consent dialog.
@@ -382,7 +427,7 @@ class Smoke:
 
     def scroll(self, root, down):
         scrollable = next((node for node in root.iter("node")
-                           if node.get("scrollable") == "true" and point(node)), None)
+                           if node.get("scrollable") == "true" and node.get("visible-to-user", "true") != "false" and point(node)), None)
         if scrollable is None:
             raise SmokeFailure("No scrollable app view was found.")
         left, top, right, bottom = map(int, BOUNDS.fullmatch(scrollable.get("bounds")).groups())
@@ -531,8 +576,8 @@ class Smoke:
                   "stable disconnected status", seconds=40, stable=3)
 
     def run(self):
-        if not Path(self.args.apk).is_file() or not Path(self.args.probe_apk).is_file():
-            raise SmokeFailure("CyberVPN APK or CI HTTPS-probe APK is missing.")
+        if not all(Path(path).is_file() for path in (self.args.apk, self.args.probe_apk, self.args.hierarchy_apk)):
+            raise SmokeFailure("CyberVPN APK or a CI-only SDK probe APK is missing.")
         self.adb("wait-for-device", timeout=40)
         self.device_ready = True
         if self.adb("shell", "getprop", "sys.boot_completed").strip() != b"1":
@@ -549,6 +594,7 @@ class Smoke:
         self.adb("shell", "wm", "dismiss-keyguard", check=False)
         self.adb("install", "-r", "-g", self.args.apk, timeout=90)
         self.adb("install", "-r", "-g", self.args.probe_apk, timeout=30)
+        self.adb("install", "-r", self.args.hierarchy_apk, timeout=30)
         if self.adb("shell", "pm", "clear", PACKAGE).strip() != b"Success":
             raise SmokeFailure("Could not reset app data for a genuine first launch.")
         self.adb("logcat", "-c")
@@ -561,7 +607,7 @@ class Smoke:
         self.observed_language = "en" if "Connect VPN" in raw_labels else "ru" if CONNECT in raw_labels else None
         if self.observed_language is None:
             raise SmokeFailure("Initial screen did not expose a supported localized VPN control.")
-        navigation = ("Applications", "Connections") if self.observed_language == "en" else ("Приложения", "Соединения")
+        navigation = ("Apps", "Connections") if self.observed_language == "en" else ("Приложения", "Соединения")
         if not all(any(label in value for value in raw_labels) for label in navigation):
             raise SmokeFailure("Navigation language did not match the localized VPN control.")
         self.event("Verified: supported localized VPN control and matching navigation.")
@@ -634,6 +680,7 @@ class Smoke:
         try:
             self.adb("shell", "am", "force-stop", PACKAGE, timeout=5, check=False)
             self.adb("shell", "am", "force-stop", PROBE_PACKAGE, timeout=5, check=False)
+            self.adb("shell", "am", "force-stop", HIERARCHY_PACKAGE, timeout=5, check=False)
             self.adb("shell", "rm", "-f", "/sdcard/cybervpn-smoke-ui.xml", timeout=5, check=False)
         except SmokeFailure:
             pass
@@ -651,6 +698,20 @@ def self_test():
     assert has(english, "ключ сохранён", True) and has(english, NOTICE, True)
     assert has(english, "доступен в списке серверов.", True)
     assert "Connect VPN" in values(next(english.iter("node")))
+    snapshot = b'INSTRUMENTATION_RESULT: hierarchy=<?xml version="1.0"?><hierarchy><node text="Apps"/><node text="Connections"/></hierarchy>\nINSTRUMENTATION_CODE: -1'
+    assert has(parse_hierarchy(snapshot), "Apps") and has(parse_hierarchy(snapshot), "Connections")
+    hidden = ET.fromstring('<hierarchy><node text="Recreate key" clickable="true" enabled="true" visible-to-user="false" bounds="[0,0][100,60]"/></hierarchy>')
+    assert not has(hidden, RECREATE) and target(hidden, RECREATE) is None
+    try:
+        parse_hierarchy(snapshot.replace(b'INSTRUMENTATION_CODE: -1', b'INSTRUMENTATION_CODE: 0'))
+        raise AssertionError('A failed instrumentation must not pass.')
+    except SmokeFailure:
+        pass
+    try:
+        parse_hierarchy(b'INSTRUMENTATION_RESULT: error=HIERARCHY_UNAVAILABLE\nINSTRUMENTATION_CODE: 0')
+        raise AssertionError('An unavailable hierarchy must not pass.')
+    except SmokeFailure:
+        pass
     for label, expected in (("CONNECTED", CONNECTED), ("DISCONNECTED", DISCONNECTED),
                             ("CONNECTING", "ПОДКЛЮЧЕНИЕ"), ("RECONNECTING", "ВОССТАНОВЛЕНИЕ"),
                             ("DISCONNECTING", "ОТКЛЮЧЕНИЕ"), ("ERROR", "ОШИБКА")):
@@ -672,6 +733,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--apk')
     parser.add_argument('--probe-apk')
+    parser.add_argument('--hierarchy-apk')
     parser.add_argument('--build-probe', action='store_true', help='Build the probe APK in GitHub CI only')
     parser.add_argument('--sdk', help='Android SDK root for --build-probe')
     parser.add_argument('--serial', default='emulator-5554')
@@ -691,8 +753,8 @@ def main():
             print('HTTPS probe build failed: ' + type(exc).__name__ + ' (command output withheld).', file=sys.stderr)
             return 1
         return 0
-    if not args.apk or not args.probe_apk or not 180 <= args.timeout <= 900:
-        parser.error('--apk and --probe-apk are required; --timeout must be between 180 and 900 seconds')
+    if not args.apk or not args.probe_apk or not args.hierarchy_apk or not 180 <= args.timeout <= 900:
+        parser.error('--apk, --probe-apk and --hierarchy-apk are required; --timeout must be between 180 and 900 seconds')
     smoke = Smoke(args)
     def interrupted(_signum, _frame):
         raise SmokeFailure('Smoke check interrupted before completion.')
@@ -716,6 +778,9 @@ def main():
             'duration_seconds': round(time.monotonic() - smoke.started, 1),
             'vpn_consent_count': smoke.consent_count,
             'observed_interface_language': smoke.observed_language,
+            'hierarchy_snapshot_failures': smoke.hierarchy_failures,
+            'apk_source_sha': os.environ.get('CYBERVPN_APK_SOURCE_SHA'),
+            'harness_source_sha': os.environ.get('GITHUB_SHA'),
             'screenshots': smoke.screenshots, 'events': smoke.events,
             'traffic_probes': smoke.traffic_probes,
             'scope': 'Fresh UI provisioning, picker, native/OS VPN status, TLS-verified HTTPS explicitly bound to the VPN Network with bidirectional TUN byte growth before and after recreate. No speed benchmark, anonymity, DNS-leak, or key-URI comparison assertion.',
