@@ -13,6 +13,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.TimeUnit;
 
 import org.xmlpull.v1.XmlSerializer;
 
@@ -53,8 +54,14 @@ public final class HierarchyInstrumentation extends Instrumentation {
                     | AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS;
             automation.setServiceInfo(info);
 
-            // Deliberately do not wait for UI/accessibility idle or launch anything.
-            root = automation.getRootInActiveWindow();
+            // Give a newly launched/animated window a short bounded chance to publish
+            // a root. This polls only for availability; it never waits for UI idle.
+            long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+            do {
+                root = automation.getRootInActiveWindow();
+                if (root != null) break;
+                Thread.sleep(100);
+            } while (System.nanoTime() < until);
             if (root == null) {
                 throw new SnapshotFailure("HIERARCHY_UNAVAILABLE");
             }

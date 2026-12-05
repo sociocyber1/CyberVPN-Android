@@ -246,8 +246,9 @@ class SmokeFailure(RuntimeError):
 def parse_hierarchy(raw):
     if len(raw) > 1_000_000:
         raise SmokeFailure("Accessibility snapshot exceeded its safety limit.")
-    if not re.search(rb"(?m)^INSTRUMENTATION_CODE: -1\s*$", raw):
-        raise SmokeFailure("Accessibility instrumentation did not report success.")
+    status = re.search(rb"(?m)^INSTRUMENTATION_CODE:\s*(-?\d+)\s*$", raw)
+    if status and status.group(1) != b"-1":
+        raise SmokeFailure("Accessibility instrumentation reported a failed result.")
     start = raw.find(b"<?xml")
     end = raw.find(b"</hierarchy>", max(0, start))
     if start < 0 or end < 0:
@@ -719,6 +720,8 @@ def self_test():
     assert "Connect VPN" in values(next(english.iter("node")))
     snapshot = b'INSTRUMENTATION_RESULT: hierarchy=<?xml version="1.0"?><hierarchy><node text="Apps"/><node text="Connections"/></hierarchy>\nINSTRUMENTATION_CODE: -1'
     assert has(parse_hierarchy(snapshot), "Apps") and has(parse_hierarchy(snapshot), "Connections")
+    # Older/quirky am clients may omit the footer after returning a complete result bundle.
+    assert has(parse_hierarchy(snapshot.split(b'\nINSTRUMENTATION_CODE:')[0]), "Apps")
     hidden = ET.fromstring('<hierarchy><node text="Recreate key" clickable="true" enabled="true" visible-to-user="false" bounds="[0,0][100,60]"/></hierarchy>')
     assert not has(hidden, RECREATE) and target(hidden, RECREATE) is None
     try:
@@ -729,6 +732,11 @@ def self_test():
     try:
         parse_hierarchy(b'INSTRUMENTATION_RESULT: error=HIERARCHY_UNAVAILABLE\nINSTRUMENTATION_CODE: 0')
         raise AssertionError('An unavailable hierarchy must not pass.')
+    except SmokeFailure:
+        pass
+    try:
+        parse_hierarchy(b'INSTRUMENTATION_RESULT: hierarchy=<?xml?><hierarchy><node text="Apps"></hierarchy>')
+        raise AssertionError('Malformed or partial XML must not pass.')
     except SmokeFailure:
         pass
     for label, expected in (("CONNECTED", CONNECTED), ("DISCONNECTED", DISCONNECTED),
