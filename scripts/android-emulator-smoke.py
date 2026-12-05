@@ -270,8 +270,8 @@ def parse_hierarchy(raw):
     return root
 
 
-def values(node):
-    if node.get("visible-to-user", "true") == "false":
+def values(node, include_invisible=False):
+    if not include_invisible and node.get("visible-to-user", "true") == "false":
         return []
     raw = [node.get(key, "") for key in ("text", "content-desc")]
     aliases = []
@@ -285,12 +285,13 @@ def values(node):
     return raw + aliases
 
 
-def labelled(node, label, contains=False):
-    return any(label in text if contains else text.strip() == label for text in values(node))
+def labelled(node, label, contains=False, include_invisible=False):
+    return any(label in text if contains else text.strip() == label
+               for text in values(node, include_invisible=include_invisible))
 
 
-def has(root, label, contains=False):
-    return any(labelled(node, label, contains) for node in root.iter("node"))
+def has(root, label, contains=False, include_invisible=False):
+    return any(labelled(node, label, contains, include_invisible) for node in root.iter("node"))
 
 
 def point(node):
@@ -414,13 +415,25 @@ class Smoke:
     def observe(root):
         errors = [kind for kind, markers in PROVISION_ERRORS.items()
                   if any(has(root, marker, True) for marker in markers)]
+        all_errors = [kind for kind, markers in PROVISION_ERRORS.items()
+                      if any(has(root, marker, True, include_invisible=True) for marker in markers)]
+        recreate_target = target(root, RECREATE, True)
+        success_marker = has(root, NOTICE, True) and has(root, "доступен в списке серверов.", True)
+        success_text = has(root, NOTICE, True, include_invisible=True) and has(
+            root, "доступен в списке серверов.", True, include_invisible=True)
         return {
             "vpn_package_visible": any(node.get("package") == PACKAGE for node in root.iter("node")),
             "recreate_button_visible": has(root, RECREATE, True),
+            "recreate_button_enabled": recreate_target is not None,
             "recreate_progress_visible": has(root, "Создаём замену персонального ключа…", True),
-            "recreate_success_visible": has(root, NOTICE, True) and has(root, "доступен в списке серверов.", True),
+            "recreate_success_visible": success_marker,
+            "recreate_success_text_present_in_tree": success_text,
             "vpn_control_visible": has(root, CONNECT) or has(root, DISCONNECT),
             "provision_error_kinds": errors,
+            "provision_error_kinds_any_visibility": all_errors,
+            "client_busy_indicator_visible": any(
+                node.get("package") == PACKAGE and node.get("visible-to-user", "true") != "false"
+                and str(node.get("class", "")).endswith("ProgressBar") for node in root.iter("node")),
             "visible_node_count": sum(1 for node in root.iter("node") if node.get("visible-to-user", "true") != "false"),
         }
 
