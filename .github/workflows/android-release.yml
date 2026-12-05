@@ -23,6 +23,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
+      EXPO_PUBLIC_API_BASE_URL: https://cybervpn-yz9eomdg.manus.space
       CYBERVPN_RELEASE_KEYSTORE_BASE64: ${{ secrets.CYBERVPN_RELEASE_KEYSTORE_BASE64 }}
       CYBERVPN_RELEASE_KEYSTORE_PASSWORD: ${{ secrets.CYBERVPN_RELEASE_KEYSTORE_PASSWORD }}
       CYBERVPN_RELEASE_KEY_ALIAS: ${{ secrets.CYBERVPN_RELEASE_KEY_ALIAS }}

@@ -16,7 +16,8 @@ const env = {
   appId: extra.appId ?? process.env.EXPO_PUBLIC_APP_ID ?? "",
   ownerId: process.env.EXPO_PUBLIC_OWNER_OPEN_ID ?? "",
   ownerName: process.env.EXPO_PUBLIC_OWNER_NAME ?? "",
-  apiBaseUrl: extra.apiBaseUrl ?? process.env.EXPO_PUBLIC_API_BASE_URL ?? "",
+  // Empty Expo extra must not mask Metro's baked EXPO_PUBLIC fallback.
+  apiBaseUrl: extra.apiBaseUrl?.trim() || process.env.EXPO_PUBLIC_API_BASE_URL?.trim() || "",
   deepLinkScheme: schemeFromBundleId,
 };
 
@@ -35,7 +36,7 @@ export const API_BASE_URL = env.apiBaseUrl;
 export function getApiBaseUrl(): string {
   // If API_BASE_URL is set, use it
   if (API_BASE_URL) {
-    return API_BASE_URL.replace(/\/$/, "");
+    return API_BASE_URL.replace(/\/+$/u, "");
   }
 
   // On web, derive from current hostname by replacing port 8081 with 3000
@@ -46,9 +47,13 @@ export function getApiBaseUrl(): string {
     if (apiHostname !== hostname) {
       return `${protocol}//${apiHostname}`;
     }
+    if ((hostname === "localhost" || hostname === "127.0.0.1") && window.location.port === "8081") {
+      return `${protocol}//${hostname}:3000`;
+    }
   }
 
-  // Fallback to empty (will use relative URL)
+  // Web can use same-origin relative routes. Native cannot infer a backend:
+  // EXPO_PUBLIC_API_BASE_URL must be baked into that release, not a server secret.
   return "";
 }
 

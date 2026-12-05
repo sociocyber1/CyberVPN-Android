@@ -1,5 +1,54 @@
-import { describe, expect, it } from "vitest";
-import { __testing } from "../server/_core/clientProvisioning";
+import type { Express, Request, Response as ExpressResponse } from "express";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { __testing, registerClientProvisioningRoutes } from "../server/_core/clientProvisioning";
+
+const USER_ID = "a05465a9-b634-4fa3-a76c-6f38d03dca32";
+const KEY = "hysteria2://fixture-only@example.test:443/?sni=example.test#Personal";
+const PRIMARY = "https://api.sociocyber.site";
+const RESERVE = "https://api.sakuracraft.tech";
+const API_KEY = "test-only-provider-key";
+
+function route() {
+  const post = vi.fn();
+  registerClientProvisioningRoutes({ post } as unknown as Express);
+  expect(post.mock.calls[0][0]).toBe("/api/vpn/client-key");
+  return post.mock.calls[0][1] as (req: Request, res: ExpressResponse) => Promise<void>;
+}
+
+function request(body: unknown = { action: "create", userId: USER_ID }, ip = "192.0.2.1") {
+  const headers = new Map<string, string>();
+  const result = { status: 200, body: undefined as unknown, headers };
+  const res = {
+    setHeader: vi.fn((name: string, value: string) => { headers.set(name, value); }),
+    status: vi.fn((status: number) => { result.status = status; return res; }),
+    json: vi.fn((body: unknown) => { result.body = body; return res; }),
+  };
+  return { req: { body, ip } as Request, res: res as unknown as ExpressResponse, result };
+}
+
+function provider(body: unknown = { hysteria2_url: KEY }, status = 200) {
+  return new Response(typeof body === "string" ? body : JSON.stringify(body), { status });
+}
+
+async function invoke(body?: unknown, ip?: string) {
+  const { req, res, result } = request(body, ip);
+  await route()(req, res);
+  return result;
+}
+
+beforeEach(() => {
+  __testing.resetState();
+  vi.stubEnv("CYBERVPN_CLIENT_API_KEY", API_KEY);
+  vi.stubGlobal("fetch", vi.fn(() => Promise.reject(new Error("Unexpected provider HTTP request"))));
+  vi.spyOn(console, "error").mockImplementation(() => undefined);
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
+});
 
 describe("client provisioning response parsing", () => {
   it("finds a hy2 key nested in server JSON", () => {
@@ -7,12 +56,225 @@ describe("client provisioning response parsing", () => {
       .toBe("hy2://secret@example.test:443?auth=x");
   });
 
+  it("finds the actual provider hysteria2_url response field", () => {
+    expect(__testing.findHysteriaUri({ status: "success", hysteria2_url: KEY })).toBe(KEY);
+  });
+
   it("finds a hysteria2 URI embedded in plain text", () => {
     expect(__testing.findHysteriaUri("Created: hysteria2://user@example.test:8443?auth=abc"))
       .toBe("hysteria2://user@example.test:8443?auth=abc");
   });
 
-  it("rejects responses without a supported key", () => {
-    expect(__testing.findHysteriaUri({ ok: true, message: "client created" })).toBeUndefined();
+  it("handles arrays, rejects an invalid first candidate, and lowercases the scheme", () => {
+    expect(__testing.findHysteriaUri(["hy2://bad:0", { result: "HY2://secret@example.test:443" }]))
+      .toBe("hy2://secret@example.test:443");
+  });
+
+  it("retains an exact key fragment ending in punctuation", () => {
+    expect(__testing.findHysteriaUri(`${KEY}.`)).toBe(`${KEY}.`);
+  });
+
+  it.each([
+    { ok: true, message: "client created" },
+    "hysteria://secret@example.test:443",
+    "hy2://",
+    "hy2://secret@:443",
+    "hy2://example.test:443",
+    "hy2://secret@example.test:0",
+    "hy2://secret@example.test:65536",
+    "hy2://secret@example.test:notaport",
+    "hy2://secret@example.test:443/config",
+    "hy2://secret@example.test:443?auth=%zz",
+  ])("rejects an invalid or unsupported key: %j", (input) => {
+    expect(__testing.findHysteriaUri(input)).toBeUndefined();
+  });
+
+  it("bounds recursive depth and key length", () => {
+    let nested: unknown = KEY;
+    for (let i = 0; i < 10; i++) nested = { data: nested };
+    expect(__testing.findHysteriaUri(nested)).toBeUndefined();
+    expect(__testing.findHysteriaUri(`hy2://${"x".repeat(17_000)}@example.test:443`)).toBeUndefined();
+  });
+});
+
+describe("client provisioning backend route", () => {
+  it("preserves create email/days=0 contract and server-only API key", async () => {
+    vi.mocked(fetch).mockResolvedValueOnce(provider());
+    const result = await invoke();
+    expect(result.status).toBe(200);
+    expect(result.body).toEqual({ userId: USER_ID, key: KEY, serverId: "sociocyber" });
+    expect(result.headers.get("Cache-Control")).toBe("no-store");
+    expect(fetch).toHaveBeenCalledTimes(1);
+    const [url, init] = vi.mocked(fetch).mock.calls[0];
+    expect(url).toBe(`${PRIMARY}/api/create-client`);
+    expect(JSON.parse(init!.body as string)).toEqual({ email: USER_ID, days: 0 });
+    expect(init).toMatchObject({ method: "POST", headers: { "Content-Type": "application/json", "X-API-Key": API_KEY }, redirect: "error" });
+    expect(init!.signal).toBeInstanceOf(AbortSignal);
+    expect(JSON.stringify(result.body)).not.toContain(API_KEY);
+  });
+
+  it("preserves recreate email-only contract", async () => {
+    vi.mocked(fetch).mockResolvedValueOnce(provider());
+    expect((await invoke({ action: "recreate", userId: USER_ID })).status).toBe(200);
+    expect(vi.mocked(fetch).mock.calls[0][0]).toBe(`${PRIMARY}/api/recreate-client`);
+    expect(JSON.parse(vi.mocked(fetch).mock.calls[0][1]!.body as string)).toEqual({ email: USER_ID });
+  });
+
+  it("recovers create conflict on the same provider before failover", async () => {
+    vi.mocked(fetch).mockResolvedValueOnce(provider({ error: "Client already exists" }, 409)).mockResolvedValueOnce(provider());
+    expect((await invoke()).body).toEqual({ userId: USER_ID, key: KEY, serverId: "sociocyber" });
+    expect(vi.mocked(fetch).mock.calls.map(([url]) => url)).toEqual([`${PRIMARY}/api/create-client`, `${PRIMARY}/api/recreate-client`]);
+    expect(JSON.parse(vi.mocked(fetch).mock.calls[1][1]!.body as string)).toEqual({ email: USER_ID });
+  });
+
+  it("falls back after failed conflict recovery and recovers a reserve conflict once", async () => {
+    vi.mocked(fetch)
+      .mockResolvedValueOnce(provider("exists", 409))
+      .mockResolvedValueOnce(provider("unavailable", 503))
+      .mockResolvedValueOnce(provider("exists", 409))
+      .mockResolvedValueOnce(provider());
+    expect((await invoke()).body).toEqual({ userId: USER_ID, key: KEY, serverId: "sakuracraft" });
+    expect(vi.mocked(fetch).mock.calls.map(([url]) => url)).toEqual([
+      `${PRIMARY}/api/create-client`, `${PRIMARY}/api/recreate-client`, `${RESERVE}/api/create-client`, `${RESERVE}/api/recreate-client`,
+    ]);
+  });
+
+  it.each(["network", "invalid", "http"])("falls back after primary %s failure", async (kind) => {
+    if (kind === "network") vi.mocked(fetch).mockRejectedValueOnce(new Error("offline"));
+    else vi.mocked(fetch).mockResolvedValueOnce(kind === "invalid" ? provider({ key: "hy2://bad" }) : provider("unavailable", 503));
+    vi.mocked(fetch).mockResolvedValueOnce(provider());
+    expect((await invoke()).body).toEqual({ userId: USER_ID, key: KEY, serverId: "sakuracraft" });
+    expect(vi.mocked(fetch).mock.calls[1][0]).toBe(`${RESERVE}/api/create-client`);
+  });
+
+  it("keeps recreate action on reserve", async () => {
+    vi.mocked(fetch).mockResolvedValueOnce(provider("error", 502)).mockResolvedValueOnce(provider());
+    expect((await invoke({ action: "recreate", userId: USER_ID })).status).toBe(200);
+    expect(vi.mocked(fetch).mock.calls[1][0]).toBe(`${RESERVE}/api/recreate-client`);
+    expect(JSON.parse(vi.mocked(fetch).mock.calls[1][1]!.body as string)).toEqual({ email: USER_ID });
+  });
+
+  it("fails closed without server credentials and does not consume rate limits", async () => {
+    vi.stubEnv("CYBERVPN_CLIENT_API_KEY", " ");
+    for (let i = 0; i < 5; i++) expect((await invoke()).status).toBe(503);
+    expect(fetch).not.toHaveBeenCalled();
+    vi.stubEnv("CYBERVPN_CLIENT_API_KEY", API_KEY);
+    vi.mocked(fetch).mockResolvedValueOnce(provider());
+    expect((await invoke()).status).toBe(200);
+  });
+
+  it.each([
+    undefined, null, {}, { action: "delete", userId: USER_ID }, { action: "create", userId: "short" },
+    { action: "create", userId: "invalid@user.test" }, { action: "create", userId: 123 },
+  ])("rejects malformed requests without provider HTTP: %j", async (body) => {
+    const { req, res, result } = request(body);
+    req.body = body;
+    await route()(req, res);
+    expect(result.status).toBe(400);
+    expect(result.headers.get("Cache-Control")).toBe("no-store");
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("coalesces simultaneous same-action requests for one installation", async () => {
+    let resolve!: (response: globalThis.Response) => void;
+    vi.mocked(fetch).mockImplementationOnce(() => new Promise<globalThis.Response>((done) => { resolve = done; }));
+    const handler = route();
+    const a = request(); const b = request();
+    const first = handler(a.req, a.res); const second = handler(b.req, b.res);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    resolve(provider());
+    await Promise.all([first, second]);
+    expect(a.result.body).toEqual(b.result.body);
+    expect(a.result.status).toBe(200);
+  });
+
+  it("rejects an overlapping opposite action without rotating twice", async () => {
+    let resolve!: (response: globalThis.Response) => void;
+    vi.mocked(fetch).mockImplementationOnce(() => new Promise((done) => { resolve = done; }));
+    const handler = route();
+    const a = request(); const b = request({ action: "recreate", userId: USER_ID });
+    const first = handler(a.req, a.res);
+    await handler(b.req, b.res);
+    expect(b.result.status).toBe(409);
+    expect(b.result.headers.get("Retry-After")).toBe("24");
+    expect(fetch).toHaveBeenCalledTimes(1);
+    resolve(provider());
+    await first;
+  });
+
+  it("uses a short per-action cooldown but allows a manual recreate after create", async () => {
+    vi.useFakeTimers();
+    vi.mocked(fetch).mockImplementation(async () => provider());
+    expect((await invoke()).status).toBe(200);
+    const throttled = await invoke();
+    expect(throttled.status).toBe(429);
+    expect(throttled.headers.get("Retry-After")).toBe("5");
+    expect((await invoke({ action: "recreate", userId: USER_ID })).status).toBe(200);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect((await invoke()).status).toBe(200);
+    expect(fetch).toHaveBeenCalledTimes(3);
+  });
+
+  it("bounds both stalled fetches to a total of 24 seconds even if abort is ignored", async () => {
+    vi.useFakeTimers();
+    vi.mocked(fetch).mockImplementation(() => new Promise(() => undefined));
+    const pending = invoke();
+    await vi.advanceTimersByTimeAsync(12_000);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(fetch).mock.calls[0][1]!.signal!.aborted).toBe(true);
+    await vi.advanceTimersByTimeAsync(12_000);
+    expect((await pending).status).toBe(502);
+    expect(vi.mocked(fetch).mock.calls[1][1]!.signal!.aborted).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("bounds stalled response body reads and still falls back", async () => {
+    vi.useFakeTimers();
+    vi.mocked(fetch).mockResolvedValueOnce({ ok: true, headers: new Headers(), text: () => new Promise(() => undefined) } as globalThis.Response)
+      .mockResolvedValueOnce(provider());
+    const pending = invoke();
+    await vi.advanceTimersByTimeAsync(12_000);
+    expect((await pending).body).toEqual({ userId: USER_ID, key: KEY, serverId: "sakuracraft" });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("keeps conflict recovery within the same 24-second total budget", async () => {
+    vi.useFakeTimers();
+    vi.mocked(fetch).mockImplementationOnce(() => new Promise((resolve) => setTimeout(() => resolve(provider("exists", 409)), 10_000)))
+      .mockImplementation(() => new Promise(() => undefined));
+    const pending = invoke();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(12_000);
+    expect(fetch).toHaveBeenCalledTimes(3);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect((await pending).status).toBe(502);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("rejects oversized provider responses and uses reserve", async () => {
+    const tooLarge = new globalThis.Response(KEY, { headers: { "Content-Length": "999999" } });
+    vi.mocked(fetch).mockResolvedValueOnce(tooLarge).mockResolvedValueOnce(provider());
+    expect((await invoke()).body).toEqual({ userId: USER_ID, key: KEY, serverId: "sakuracraft" });
+  });
+
+  it("does not leak provider credentials, raw bodies or arbitrary exception details", async () => {
+    vi.mocked(fetch).mockRejectedValueOnce(new Error(`${API_KEY} ${KEY} ${USER_ID}`)).mockResolvedValueOnce(provider(`${API_KEY} ${KEY}`, 500));
+    const result = await invoke();
+    expect(result.status).toBe(502);
+    const text = JSON.stringify(result.body) + JSON.stringify(vi.mocked(console.error).mock.calls);
+    expect(text).not.toContain(API_KEY);
+    expect(text).not.toContain(KEY);
+    expect(text).not.toContain(USER_ID);
+  });
+});
+
+describe("rate windows", () => {
+  it("expires old attempts without an indefinite block", () => {
+    const attempts = new Map<string, number[]>();
+    expect(__testing.allowed(attempts, USER_ID, 2, 0)).toBe(true);
+    expect(__testing.allowed(attempts, USER_ID, 2, 1)).toBe(true);
+    expect(__testing.allowed(attempts, USER_ID, 2, 2)).toBe(false);
+    expect(__testing.allowed(attempts, USER_ID, 2, 60_001)).toBe(true);
   });
 });
