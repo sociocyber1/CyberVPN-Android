@@ -100,8 +100,25 @@ def build_probe(sdk, output):
         remaining = 120 - (time.monotonic() - started)
         if remaining <= 0:
             raise SmokeFailure('HTTPS probe build deadline exceeded.')
-        subprocess.run(list(map(str, command)), check=True, timeout=min(60, remaining),
-                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            subprocess.run(list(map(str, command)), check=True, timeout=min(60, remaining),
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        except subprocess.CalledProcessError as error:
+            raw = error.stderr.decode('utf-8', 'replace') if error.stderr else ''
+            safe_lines = []
+            for line in raw.splitlines():
+                line = re.sub(r'/[^\s:]+', '<path>', line)
+                if (re.search(r'(?i)(error:|warning:|symbol:|location:|cannot find|does not override|unknown option|invalid flag)', line)
+                        and not SENSITIVE.search(line)
+                        and not re.search(r'https?://|\b[A-Za-z0-9_-]{32,}\b', line)):
+                    safe_lines.append(line[:400])
+            detail = '\n'.join(safe_lines[:12])
+            message = 'SDK probe build command failed.'
+            if detail:
+                message += ' Safe compiler diagnostics:\n' + detail
+            raise SmokeFailure(message) from None
+        except subprocess.TimeoutExpired:
+            raise SmokeFailure('SDK probe build command timed out.') from None
     with tempfile.TemporaryDirectory(prefix='cybervpn-https-probe-') as folder:
         temp = Path(folder)
         manifest = temp / 'AndroidManifest.xml'
@@ -749,8 +766,11 @@ def main():
             parser.error('--sdk is required with --build-probe')
         try:
             build_probe(args.sdk, args.output)
+        except SmokeFailure as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
         except Exception as exc:
-            print('HTTPS probe build failed: ' + type(exc).__name__ + ' (command output withheld).', file=sys.stderr)
+            print('SDK probe build failed: ' + type(exc).__name__ + ' (details withheld).', file=sys.stderr)
             return 1
         return 0
     if not args.apk or not args.probe_apk or not args.hierarchy_apk or not 180 <= args.timeout <= 900:
