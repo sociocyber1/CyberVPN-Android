@@ -127,7 +127,7 @@ func TestServeDNSPackets_directAnswerLeaseExistsBeforeResponseWrite(t *testing.T
 	packets.in <- fakePacket{data: dnsQuery("example.com"), addr: dest}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
-	go func() { _ = h.serveDNSPackets(ctx, packets, dest.String()); close(done) }()
+	go func() { _ = h.serveDNSPackets(ctx, packets, dest.String(), M.Socksaddr{}, dest); close(done) }()
 	select {
 	case answer := <-packets.out:
 		address := netip.MustParseAddr("203.0.113.7")
@@ -157,7 +157,10 @@ func TestServeDNSStream_directAnswerLeaseExistsBeforeResponseWrite(t *testing.T)
 	h.session.domainIPs = newDomainAddressRegistry(8)
 	clientConn, serverConn := net.Pipe()
 	done := make(chan struct{})
-	go func() { _ = h.serveDNSStream(context.Background(), serverConn); close(done) }()
+	go func() {
+		_ = h.serveDNSStream(context.Background(), serverConn, M.Socksaddr{}, M.ParseSocksaddr("172.19.0.2:53"))
+		close(done)
+	}()
 	if err := writeDNSFrame(clientConn, dnsQuery("example.com")); err != nil {
 		t.Fatal(err)
 	}

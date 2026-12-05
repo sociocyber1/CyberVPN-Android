@@ -37,3 +37,15 @@ Cloud Sandbox не содержит Android SDK/NDK, Go, ADB, эмулятора
 ## Сверка DNS-модели с hy2tui
 
 README проекта [sociocyber1/hy2tui](https://github.com/sociocyber1/hy2tui) описывает отдельный список пользовательских DNS-серверов, применяемый внутри туннеля, с приоритетом, проверкой скорости и live-update; для доменов NoToVPN там отдельно указан `direct_dns`. README также описывает быстрый выбор ответа: сначала основной резолвер, затем остальные с интервалом 300 мс; побеждает первый ответ. Это использовано как архитектурный ориентир, а не как гарантия измеренной скорости на сети CyberVPN.
+
+## DNS visibility and selected approach
+
+Android routes the configured VPN DNS server through the VPN interface when a full-device route is installed. CyberVPN's Go DNS upstream uses the Hysteria client to exchange DNS with the selected recursive resolver; the upstream packets therefore travel inside the Hysteria connection rather than as local port-53 traffic. For the ISP/TSPU on the access link, this hides DNS message contents without adding a second outer protocol. It does not hide that the device is communicating with a VPN endpoint, and it cannot hide domain names exposed by TLS SNI, IP destinations, app-level DoH/DoT outside the TUN, or DNS handled before entering the VPN. DoH/DoT provide encryption to their resolver but do not by themselves hide the resolver IP, connection timing, or VPN metadata; in this client they are not selected as the outer camouflage layer.
+
+The app should therefore present a simple choice of public recursive resolver while keeping DNS-over-UDP as an internal Go-to-resolver transport that is itself carried over Hysteria. This is not a guarantee against active DPI classification or blocking of Hysteria endpoints. Resolver privacy and filtering policy remain provider-dependent.
+
+References: Android `VpnService.Builder.addDnsServer` and routes: https://developer.android.com/reference/android/net/VpnService.Builder ; DoH security properties and limits: https://datatracker.ietf.org/doc/html/rfc8484
+
+### IP country label
+
+Country metadata uses HTTPS ipwho.is with only the VPN endpoint IP, not its key or USER_ID. DNS hostname resolution happens on the backend. Results are approximate, cached and optional: lookup failure must not gate connecting. Official contract: https://ipwhois.io/documentation (checked 2026-12-05); free tier states 1,000 requests/day and commercial use allowed. No claim that IP geolocation proves physical server location.

@@ -199,6 +199,19 @@ func buildServFail(query []byte) []byte {
 	return resp
 }
 
+// buildRefused returns only the validated question, dropping additional records
+// together with their counts so blocked EDNS queries remain well-formed.
+func buildRefused(query []byte) []byte {
+	if !validDNSQuery(query) {
+		return nil
+	}
+	resp := buildNoData(query)
+	if resp != nil {
+		resp[3] = 0x80 | 0x05
+	}
+	return resp
+}
+
 const dnsTypeAAAA = 28
 
 func dnsQuestionType(query []byte) (uint16, bool) {

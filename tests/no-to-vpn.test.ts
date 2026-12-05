@@ -7,8 +7,8 @@ vi.mock("@react-native-async-storage/async-storage", () => ({
 import { DEFAULT_NO_TO_VPN_SETTINGS, loadNoToVpnSettings, parseDomainSuffixes, parseNoToVpnSites, saveNoToVpnSettings } from "../lib/no-to-vpn";
 
 describe("NoToVPN defaults and migration", () => {
-  it("starts with no preset suffixes or sites", () => {
-    expect(DEFAULT_NO_TO_VPN_SETTINGS).toEqual({ enabled: false, suffixes: [], sites: [] });
+  it("starts disabled with the requested site-only suggestions", () => {
+    expect(DEFAULT_NO_TO_VPN_SETTINGS).toEqual({ enabled: false, suffixes: [], sites: [".vk.ru", ".mail.ru", ".yandex.ru", ".ozon.ru", ".wildberries.ru", ".market.yandex.ru", ".megamarket.ru", ".aliexpress.ru"] });
   });
 
   it("clears the exact old built-in prefill instead of treating it as user rules", async () => {
@@ -18,8 +18,8 @@ describe("NoToVPN defaults and migration", () => {
       suffixes: [".ru", ".kz", ".eu"],
       sites: ["gosuslugi.ru", "government.ru", "nalog.gov.ru", "kremlin.ru"],
     }));
-    expect(await loadNoToVpnSettings()).toEqual({ enabled: false, suffixes: [], sites: [] });
-    expect(storage.default.setItem).toHaveBeenCalledWith("cybervpn.noToVpn.v1", JSON.stringify({ enabled: false, suffixes: [], sites: [] }));
+    expect(await loadNoToVpnSettings()).toEqual(DEFAULT_NO_TO_VPN_SETTINGS);
+    expect(storage.default.setItem).toHaveBeenCalledWith("cybervpn.noToVpn.v1", JSON.stringify(DEFAULT_NO_TO_VPN_SETTINGS));
   });
 });
 
@@ -65,6 +65,17 @@ describe("NoToVPN exact site list", () => {
   });
 });
 
+describe("NoToVPN site-only zone protection", () => {
+  it.each([".ru", ".kz", "*.eu", "ru"])("rejects a bare domain zone %s", (zone) => {
+    expect(parseNoToVpnSites(zone).ok).toBe(false);
+  });
+  it("removes legacy zones without losing explicit sites", async () => {
+    const storage = await import("@react-native-async-storage/async-storage");
+    vi.mocked(storage.default.getItem).mockResolvedValueOnce(JSON.stringify({ enabled: true, suffixes: [".ru", ".kz"], sites: ["example.ru"] }));
+    expect(await loadNoToVpnSettings()).toEqual({ enabled: true, suffixes: [], sites: ["example.ru"] });
+  });
+});
+
 describe("NoToVPN empty policy", () => {
   it("can be enabled with no user rules and saves no direct routes", async () => {
     const storage = await import("@react-native-async-storage/async-storage");
@@ -74,9 +85,8 @@ describe("NoToVPN empty policy", () => {
 });
 
 describe("NoToVPN combined Android rule limit", () => {
-  it("rejects settings whose zone and site lists exceed 400 rules in total", async () => {
-    const suffixes = Array.from({ length: 201 }, (_, index) => `.zone${index}.example`);
-    const sites = Array.from({ length: 200 }, (_, index) => `site${index}.example`);
-    await expect(saveNoToVpnSettings({ enabled: false, suffixes, sites })).rejects.toThrow("400 правил NoToVPN суммарно");
+  it("rejects a site-only list exceeding 400 rules", async () => {
+    const sites = Array.from({ length: 401 }, (_, index) => `site${index}.example`);
+    await expect(saveNoToVpnSettings({ enabled: false, suffixes: [], sites })).rejects.toThrow("не более 400 сайтов");
   });
 });

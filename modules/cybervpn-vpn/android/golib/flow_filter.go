@@ -27,6 +27,36 @@ func (f tcpFlowFilterAdapter) Allow(_ int32, sourceAddress string, sourcePort in
 
 type flowFilterHolder struct{ filter FlowFilter }
 
+// DNSObserver makes DNS visibility and policy decisions at the resolver boundary.
+// Implementations must not infer an application when the original flow owner is unknown.
+// Callbacks may run concurrently and must return promptly. Outcomes describe
+// resolution (blocked, local, cache, resolved, error), not delivery to the app.
+type DNSObserver interface {
+	AllowDNS(protocol int32, sourceAddress string, sourcePort int32, destinationAddress string, destinationPort int32, domain string) bool
+	OnDNSQuery(protocol int32, sourceAddress string, sourcePort int32, destinationAddress string, destinationPort int32, domain string, qtype int32, elapsedMillis int64, outcome string)
+}
+
+type dnsObserverHolder struct{ observer DNSObserver }
+
+func (s *Session) SetDNSObserver(observer DNSObserver) {
+	if observer == nil {
+		s.dnsObserver.Store(nil)
+		return
+	}
+	s.dnsObserver.Store(&dnsObserverHolder{observer: observer})
+}
+
+func (s *Session) allowDNS(protocol int32, source, destination M.Socksaddr, domain string) bool {
+	holder := s.dnsObserver.Load()
+	return holder == nil || holder.observer.AllowDNS(protocol, source.Addr.String(), int32(source.Port), destination.Addr.String(), int32(destination.Port), domain)
+}
+
+func (s *Session) recordDNSQuery(protocol int32, source, destination M.Socksaddr, domain string, qtype int32, elapsedMillis int64, outcome string) {
+	if holder := s.dnsObserver.Load(); holder != nil {
+		holder.observer.OnDNSQuery(protocol, source.Addr.String(), int32(source.Port), destination.Addr.String(), int32(destination.Port), domain, qtype, elapsedMillis, outcome)
+	}
+}
+
 func (s *Session) SetFlowFilter(filter FlowFilter) {
 	if filter == nil {
 		s.flowFilter.Store(nil)

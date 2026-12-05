@@ -18,7 +18,7 @@ export default function TabLayout() {
       tabBarStyle: { paddingTop: 7, paddingBottom: bottomPadding, height: 57 + bottomPadding, backgroundColor: COLORS.bg, borderTopColor: COLORS.edge, borderTopWidth: 1 },
     }}>
       <Tabs.Screen name="index" options={{ title: "VPN", tabBarIcon: ({ color, size }) => <MaterialCommunityIcons name="shield-lock-outline" color={color} size={size} /> }} />
-      <Tabs.Screen name="firewall" options={{ title: "Firewall", tabBarIcon: ({ color, size }) => <MaterialCommunityIcons name="shield-off-outline" color={color} size={size} /> }} />
+      <Tabs.Screen name="firewall" options={{ title: "Приложения", tabBarIcon: ({ color, size }) => <MaterialCommunityIcons name="apps" color={color} size={size} /> }} />
       <Tabs.Screen name="connections" options={{ title: "Соединения", tabBarIcon: ({ color, size }) => <MaterialCommunityIcons name="radar" color={color} size={size} /> }} />
     </Tabs>
   );

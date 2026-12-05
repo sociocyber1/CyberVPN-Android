@@ -1,0 +1,252 @@
+name: Android emulator check (nonpublishing)
+
+# Dispatch only after the backend is accessible with the user's publish consent.
+# This workflow never creates a release or uploads assets to a GitHub Release.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-emulator-check-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  EXPO_PUBLIC_API_BASE_URL: https://cybervpn-yz9eomdg.manus.space
+  CI: "true"
+  EXPO_NO_TELEMETRY: "1"
+
+jobs:
+  build-apk:
+    name: Build signed emulator-only APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Check out selected source
+        uses: actions/checkout@v5
+
+      - name: Require the already-accessible backend (does not publish it)
+        timeout-minutes: 2
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Do not call client-key here: provisioning must be exercised in the UI.
+          curl --fail --silent --show-error --connect-timeout 10 --max-time 30 \
+            "$EXPO_PUBLIC_API_BASE_URL/api/health" -o "$RUNNER_TEMP/cybervpn-health.json"
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          body = json.loads((Path(os.environ['RUNNER_TEMP']) / 'cybervpn-health.json').read_text())
+          if not isinstance(body, dict) or body.get('ok') is not True:
+              raise SystemExit('Backend health gate failed; dispatch only once the backend is accessible.')
+          print('Backend health gate passed; key-provider availability is not yet verified.')
+          PY
+
+      - name: Set up Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      # Same persistent signing secrets and PKCS#12 validation as android-release.yml.
+      # Scope secrets to these steps, not to emulator tests or artifact upload.
+      - name: Validate and stage the persistent release keystore
+        shell: bash
+        env:
+          CYBERVPN_RELEASE_KEYSTORE_BASE64: ${{ secrets.CYBERVPN_RELEASE_KEYSTORE_BASE64 }}
+          CYBERVPN_RELEASE_KEYSTORE_PASSWORD: ${{ secrets.CYBERVPN_RELEASE_KEYSTORE_PASSWORD }}
+          CYBERVPN_RELEASE_KEY_ALIAS: ${{ secrets.CYBERVPN_RELEASE_KEY_ALIAS }}
+          CYBERVPN_RELEASE_KEY_PASSWORD: ${{ secrets.CYBERVPN_RELEASE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          required=(CYBERVPN_RELEASE_KEYSTORE_BASE64 CYBERVPN_RELEASE_KEYSTORE_PASSWORD CYBERVPN_RELEASE_KEY_ALIAS CYBERVPN_RELEASE_KEY_PASSWORD)
+          missing=()
+          for name in "${required[@]}"; do
+            if [[ -z "${!name:-}" ]]; then missing+=("$name"); fi
+          done
+          if (( ${#missing[@]} > 0 )); then
+            printf 'Missing required GitHub Actions secret(s): %s\n' "${missing[*]}" >&2
+            exit 1
+          fi
+          KEYSTORE_FILE="$RUNNER_TEMP/cybervpn-emulator-key.p12"
+          umask 077
+          printf '%s' "$CYBERVPN_RELEASE_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_FILE"
+          test -s "$KEYSTORE_FILE"
+          if ! keytool -list -storetype PKCS12 -keystore "$KEYSTORE_FILE" \
+              -storepass "$CYBERVPN_RELEASE_KEYSTORE_PASSWORD" \
+              -alias "$CYBERVPN_RELEASE_KEY_ALIAS" >/dev/null 2>&1; then
+            echo 'Could not open the persistent PKCS#12 keystore with the configured password and alias.' >&2
+            exit 1
+          fi
+          printf 'CYBERVPN_RELEASE_STORE_FILE=%s\n' "$KEYSTORE_FILE" >> "$GITHUB_ENV"
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9.12.0
+          run_install: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+          cache: pnpm
+
+      - name: Use preinstalled Android SDK and install NDK
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -type f -name sdkmanager 2>/dev/null | sort -V | tail -n 1)"
+          if [[ -z "$SDKMANAGER" ]]; then
+            echo 'Android SDK command-line tools were not found.' >&2
+            exit 1
+          fi
+          echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
+          echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
+          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+          "$SDKMANAGER" --install "ndk;27.2.12479018"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - name: Install JavaScript dependencies
+        timeout-minutes: 10
+        run: pnpm install --frozen-lockfile
+
+      - name: Generate native Android project
+        timeout-minutes: 10
+        run: pnpm exec expo prebuild --platform android --no-install
+
+      - name: Build signed emulator-only APK (no release publication)
+        timeout-minutes: 65
+        working-directory: android
+        env:
+          CYBERVPN_REQUIRE_RELEASE_SIGNING: "true"
+          CYBERVPN_RELEASE_KEYSTORE_PASSWORD: ${{ secrets.CYBERVPN_RELEASE_KEYSTORE_PASSWORD }}
+          CYBERVPN_RELEASE_KEY_ALIAS: ${{ secrets.CYBERVPN_RELEASE_KEY_ALIAS }}
+          CYBERVPN_RELEASE_KEY_PASSWORD: ${{ secrets.CYBERVPN_RELEASE_KEY_PASSWORD }}
+          # Go calls this amd64; Android packages it under x86_64.
+          CYBERVPN_GOMOBILE_TARGETS: android/arm64,android/arm,android/amd64
+        # Overrides the generated Expo ARM-only property for this CI build only.
+        run: ./gradlew --no-daemon --stacktrace -PreactNativeArchitectures=x86_64 assembleRelease
+
+      - name: Verify emulator ABI, signature, and stage internal APK
+        timeout-minutes: 2
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          from zipfile import ZipFile
+          apk = Path('android/app/build/outputs/apk/release/app-release.apk')
+          aar = Path('modules/cybervpn-vpn/android/libs/golib.aar')
+          for path, required in ((aar, 'jni/x86_64/libgojni.so'), (apk, 'lib/x86_64/libgojni.so')):
+              if not path.is_file():
+                  raise SystemExit('Expected Android build output is missing.')
+              with ZipFile(path) as archive:
+                  if required not in archive.namelist():
+                      raise SystemExit('Emulator x86_64 Go core missing from ' + str(path))
+          with ZipFile(apk) as archive:
+              if 'lib/x86_64/libreactnative.so' not in archive.namelist():
+                  raise SystemExit('Emulator x86_64 React Native library is missing from APK.')
+          PY
+          APKSIGNER="$(find "$ANDROID_HOME/build-tools" -type f -name apksigner 2>/dev/null | sort -V | tail -n 1)"
+          test -n "$APKSIGNER"
+          "$APKSIGNER" verify android/app/build/outputs/apk/release/app-release.apk
+          mkdir -p emulator-build
+          cp android/app/build/outputs/apk/release/app-release.apk emulator-build/CyberVPN-emulator-only.apk
+
+      - name: Build SDK-only HTTPS traffic probe (CI only, ephemeral test signer)
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/android-emulator-smoke.py --build-probe --sdk "$ANDROID_HOME" --output emulator-build
+          (cd emulator-build && sha256sum CyberVPN-emulator-only.apk CyberVPN-traffic-probe.apk > SHA256SUMS.txt)
+
+      - name: Upload internal emulator APK (not a release asset)
+        uses: actions/upload-artifact@v4
+        with:
+          name: CyberVPN-emulator-only-${{ github.run_id }}-${{ github.run_attempt }}
+          path: emulator-build/*
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Remove signing material
+        if: always()
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/cybervpn-emulator-key.p12" "$RUNNER_TEMP/cybervpn-health.json"
+
+  emulator-smoke:
+    name: UI + native VPN smoke / API ${{ matrix.api-level }}
+    needs: build-apk
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        api-level: [29, 35]
+    steps:
+      - name: Check out the same source
+        uses: actions/checkout@v5
+
+      - name: Download internal emulator APK
+        uses: actions/download-artifact@v4
+        with:
+          name: CyberVPN-emulator-only-${{ github.run_id }}-${{ github.run_attempt }}
+          path: emulator-build
+
+      - name: Verify internal APK checksum
+        working-directory: emulator-build
+        run: sha256sum --check SHA256SUMS.txt
+
+      - name: Check script helpers without an emulator
+        run: python3 scripts/android-emulator-smoke.py --self-test
+
+      - name: Enable and require KVM
+        timeout-minutes: 2
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          if [[ ! -c /dev/kvm || ! -r /dev/kvm || ! -w /dev/kvm ]]; then
+            echo 'KVM is unavailable; refusing to substitute an unaccelerated emulator.' >&2
+            exit 1
+          fi
+
+      - name: Verify create, VPN-bound HTTPS through TUN, recreate, reconnect
+        timeout-minutes: 18
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: ${{ matrix.api-level }}
+          target: google_apis
+          arch: x86_64
+          profile: pixel_2
+          cores: 2
+          ram-size: 2048M
+          emulator-boot-timeout: 300
+          disable-linux-hw-accel: false
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -camera-back none -camera-front none -accel on
+          # google_apis (not Play Store) is rootable for read-only TUN counters.
+          script: timeout --signal=TERM --kill-after=20s 12m python3 scripts/android-emulator-smoke.py --apk emulator-build/CyberVPN-emulator-only.apk --probe-apk emulator-build/CyberVPN-traffic-probe.apk --serial emulator-5554 --output smoke-artifacts/api-${{ matrix.api-level }} --timeout 600
+
+      # Never upload raw logcat, raw hierarchy XML, app storage, or QR/key views.
+      - name: Upload guarded screenshots and sanitized diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: CyberVPN-emulator-smoke-api-${{ matrix.api-level }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            smoke-artifacts/api-${{ matrix.api-level }}/*.png
+            smoke-artifacts/api-${{ matrix.api-level }}/*.json
+            smoke-artifacts/api-${{ matrix.api-level }}/logcat-redacted.txt
+          if-no-files-found: warn
+          retention-days: 7

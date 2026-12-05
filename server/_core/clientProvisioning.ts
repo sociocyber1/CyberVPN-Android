@@ -1,13 +1,15 @@
 import type { Express, Request, Response } from "express";
 
 const UPSTREAMS = [
-  { id: "sociocyber", origin: "https://api.sociocyber.site" },
-  { id: "sakuracraft", origin: "https://api.sakuracraft.tech" },
+  { id: "s1", origin: "https://api-s1.sociocyber.site" },
+  { id: "s2", origin: "https://api-s2.sociocyber.site" },
+  { id: "s3", origin: "https://api-s3.sociocyber.site" },
 ] as const;
 const WINDOW_MS = 60_000;
 const MAX_PER_CLIENT = 4;
 const MAX_PER_IP = 15;
-const UPSTREAM_TIMEOUT_MS = 12_000;
+const UPSTREAM_TIMEOUT_MS = 8_000;
+const TOTAL_TIMEOUT_MS = 24_000;
 const RETRY_COOLDOWN_MS = 5_000;
 const MAX_RESPONSE_LENGTH = 262_144;
 const MAX_KEY_LENGTH = 16_384;
@@ -15,8 +17,9 @@ const clientAttempts = new Map<string, number[]>();
 const ipAttempts = new Map<string, number[]>();
 const retryAfter = new Map<string, number>();
 type Action = "create" | "recreate";
-type ClientResult = { userId: string; key: string; serverId: string };
-const inFlight = new Map<string, { action: Action; promise: Promise<ClientResult> }>();
+type ServerId = (typeof UPSTREAMS)[number]["id"];
+type ClientResult = { userId: string; key: string; serverId: ServerId; serverDomain: string };
+const inFlight = new Map<string, { action: Action; serverId?: ServerId; promise: Promise<ClientResult> }>();
 
 function allowed(map: Map<string, number[]>, key: string, max: number, now = Date.now()): boolean {
   const recent = (map.get(key) ?? []).filter((time) => now - time < WINDOW_MS);
@@ -128,32 +131,40 @@ async function callUpstream(origin: string, action: Action, userId: string, apiK
   }
 }
 
-async function requestProviders(action: Action, userId: string, apiKey: string): Promise<ClientResult> {
+async function requestProviders(action: Action, userId: string, apiKey: string, serverId?: ServerId): Promise<ClientResult> {
   const failures: string[] = [];
-  // Conflict recovery must not double the time spent waiting on providers.
-  const expiresAt = Date.now() + UPSTREAM_TIMEOUT_MS * UPSTREAMS.length;
-  const call = (origin: string, nextAction: Action) => {
-    const remaining = expiresAt - Date.now();
-    if (remaining <= 0) return Promise.reject(new UpstreamError("total request budget exceeded"));
-    return callUpstream(origin, nextAction, userId, apiKey, Math.min(remaining, UPSTREAM_TIMEOUT_MS));
-  };
-  for (const upstream of UPSTREAMS) {
+  const expiresAt = Date.now() + TOTAL_TIMEOUT_MS;
+  // Provider databases are independent. Only the known issuer may be recreated.
+  // Missing/legacy issuer metadata always uses the normal CREATE sequence.
+  const issuer = action === "recreate" ? UPSTREAMS.find((upstream) => upstream.id === serverId) : undefined;
+  const providers = issuer ? [issuer, ...UPSTREAMS.filter((upstream) => upstream !== issuer)] : UPSTREAMS;
+  for (const upstream of providers) {
+    // One shared 8-second budget per provider includes any 409 recovery, so a
+    // slow conflict cannot starve the next provider or extend the total budget.
+    const providerExpiresAt = Math.min(expiresAt, Date.now() + UPSTREAM_TIMEOUT_MS);
+    const call = (nextAction: Action) => {
+      const remaining = providerExpiresAt - Date.now();
+      if (remaining <= 0) return Promise.reject(new UpstreamError("request budget exceeded"));
+      return callUpstream(upstream.origin, nextAction, userId, apiKey, remaining);
+    };
+    const providerAction = upstream === issuer ? "recreate" : "create";
     try {
       let key: string;
       try {
-        key = await call(upstream.origin, action);
+        key = await call(providerAction);
       } catch (error) {
-        if (action !== "create" || !(error instanceof UpstreamError) || error.status !== 409) throw error;
+        if (providerAction !== "create" || !(error instanceof UpstreamError) || error.status !== 409) throw error;
         // An earlier create may have succeeded before the app lost its response.
-        // Recover the same account before attempting the reserve provider.
-        key = await call(upstream.origin, "recreate");
+        // A same-server 409 establishes that the account exists there; recover
+        // once, never blindly recreate an account on an unrelated provider.
+        key = await call("recreate");
       }
-      return { userId, key, serverId: upstream.id };
+      return { userId, key, serverId: upstream.id, serverDomain: new URL(upstream.origin).hostname };
     } catch (error) {
       failures.push(`${upstream.id}: ${error instanceof UpstreamError ? error.message : "request failed"}`);
     }
   }
-  console.error(`[ClientProvisioning] both upstreams failed (${failures.join("; ")})`);
+  console.error(`[ClientProvisioning] all upstreams failed (${failures.join("; ")})`);
   throw new Error("Не удалось получить ключ ни с одного сервера. Повторите позже.");
 }
 
@@ -167,10 +178,15 @@ export function registerClientProvisioningRoutes(app: Express) {
     res.setHeader("Cache-Control", "no-store");
     const action = req.body?.action;
     const userId = req.body?.userId;
-    if ((action !== "create" && action !== "recreate") || typeof userId !== "string" || !/^[a-zA-Z0-9._-]{8,80}$/u.test(userId)) {
+    const requestedServerId = req.body?.serverId;
+    if ((action !== "create" && action !== "recreate") || typeof userId !== "string" || !/^[a-zA-Z0-9._-]{8,80}$/u.test(userId)
+      || (requestedServerId !== undefined && !UPSTREAMS.some((upstream) => upstream.id === requestedServerId))) {
       res.status(400).json({ error: "Invalid provisioning request" });
       return;
     }
+    // CREATE ignores a supplied issuer; it always starts at s1. No URL supplied
+    // by a client is ever used to build a provider request.
+    const serverId: ServerId | undefined = action === "recreate" ? requestedServerId : undefined;
     const apiKey = process.env.CYBERVPN_CLIENT_API_KEY?.trim();
     if (!apiKey) {
       res.status(503).json({ error: "Client provisioning is not configured" });
@@ -181,8 +197,8 @@ export function registerClientProvisioningRoutes(app: Express) {
       return;
     }
     let pending = inFlight.get(userId);
-    if (pending && pending.action !== action) {
-      cooldown(res, Math.ceil(UPSTREAM_TIMEOUT_MS * UPSTREAMS.length / 1000), 409);
+    if (pending && (pending.action !== action || pending.serverId !== serverId)) {
+      cooldown(res, Math.ceil(TOTAL_TIMEOUT_MS / 1000), 409);
       return;
     }
     if (!pending) {
@@ -192,8 +208,8 @@ export function registerClientProvisioningRoutes(app: Express) {
         cooldown(res, Math.ceil(wait / 1000));
         return;
       }
-      const promise = requestProviders(action, userId, apiKey);
-      pending = { action, promise };
+      const promise = requestProviders(action, userId, apiKey, serverId);
+      pending = { action, serverId, promise };
       inFlight.set(userId, pending);
       const finish = () => {
         if (inFlight.get(userId)?.promise === promise) inFlight.delete(userId);

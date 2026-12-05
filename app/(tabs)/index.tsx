@@ -4,20 +4,26 @@ import { MaterialCommunityIcons } from "@expo/vector-icons";
 import { useFonts } from "expo-font";
 import Svg, { Path } from "react-native-svg";
 import * as Clipboard from "expo-clipboard";
+import * as Crypto from "expo-crypto";
 import * as Linking from "expo-linking";
 import { ScreenContainer } from "@/components/screen-container";
 import { readCachedConfigs, refreshConfigs, type ServerConfig } from "@/lib/config-feed";
-import { connectVpn, disconnectVpn, readTrafficStats, readVpnStatus, replaceVpnConnection, type VpnState } from "@/lib/vpn-native";
+import { connectVpn, disconnectVpn, readTrafficStats, readVpnStatus, replaceVpnConnection, type VpnState, type VpnStatus } from "@/lib/vpn-native";
 import { createLowSpeedMonitor, observeTraffic } from "@/lib/low-speed-watch";
-import { DEFAULT_NO_TO_VPN_SETTINGS, MAX_NO_TO_VPN_RULES, loadNoToVpnSettings, parseDomainSuffixes, parseNoToVpnSites, saveNoToVpnSettings } from "@/lib/no-to-vpn";
-import { DEFAULT_VPN_DNS_SETTINGS, loadVpnDnsSettings, parseVpnDnsServers, saveVpnDnsSettings, type VpnDnsTransport } from "@/lib/dns-settings";
+import { DEFAULT_NO_TO_VPN_SETTINGS, MAX_NO_TO_VPN_RULES, loadNoToVpnSettings, parseNoToVpnSites, saveNoToVpnSettings } from "@/lib/no-to-vpn";
+import { DEFAULT_VPN_DNS_SETTINGS, getVpnDnsProviderId, getVpnDnsSettingsForProvider, getCustomVpnDnsSettings, loadVpnDnsSettings, saveVpnDnsSettings } from "@/lib/dns-settings";
 import { PUBLIC_DNS_PRESETS } from "@/lib/dns-presets";
 import { noToVpnStyles } from "@/lib/no-to-vpn-styles";
 import { BANK_CARD_NUMBER, CYBERCORD_REPOSITORY_URL, ORGANIZATION_NAME, PROJECT_YOUTUBE_URL, SOCIOCYBERNEERING_VIDEO_URL, copyBankCardNumber, openSupportDestination } from "@/lib/support-info";
 import { VpnPlanet } from "@/components/vpn-planet";
 import { CameraView, useCameraPermissions } from "expo-camera";
 import QRCode from "react-native-qrcode-svg";
-import { getClientUserId, normalizeClientKey, provisionClient, readStoredClientKey, storeClientKey } from "@/lib/client-provisioning";
+import { getClientUserId, normalizeClientKey, provisionClient, readStoredClientRecord, storeClientKey } from "@/lib/client-provisioning";
+
+import { availableServers, CLIENT_SERVER_ID, resolveSelectedServer } from "@/lib/server-selection";
+
+import { readServerCountry } from "@/lib/server-location";
+import { canRecoverPersonalSession, sessionIsCurrent, shouldRecoverFailedSession } from "@/lib/vpn-session";
 
 const COLORS = { bg: "#F4F8FC", ink: "#101D2D", muted: "#708095", blue: "#2386F4", pale: "#E7F2FF", line: "#E3EAF2", white: "#FFFFFF", green: "#198754" };
 
@@ -27,6 +33,7 @@ export default function HomeScreen() {
   const [servers, setServers] = useState<ServerConfig[]>([]);
   const [selected, setSelected] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(true);
+  const [serverCountry, setServerCountry] = useState<string | null>(null);
   const [updatedAt, setUpdatedAt] = useState<Date | null>(null);
   const [feedError, setFeedError] = useState(false);
   const [supportVisible, setSupportVisible] = useState(false);
@@ -39,12 +46,23 @@ export default function HomeScreen() {
   const [vpnError, setVpnError] = useState<string | null>(null);
   const [noToVpnSettings, setNoToVpnSettings] = useState(DEFAULT_NO_TO_VPN_SETTINGS);
   const [vpnDns, setVpnDns] = useState(DEFAULT_VPN_DNS_SETTINGS);
-  const [vpnDnsInput, setVpnDnsInput] = useState(DEFAULT_VPN_DNS_SETTINGS.servers.join(", "));
   const [vpnDnsLoaded, setVpnDnsLoaded] = useState(false);
   const [vpnDnsBusy, setVpnDnsBusy] = useState(false);
+  const [customDnsInput, setCustomDnsInput] = useState("");
   const [vpnDnsError, setVpnDnsError] = useState<string | null>(null);
   const [vpnDnsNotice, setVpnDnsNotice] = useState<string | null>(null);
   const [clientKey, setClientKey] = useState<string | null>(null);
+  const [clientKeyOrigin, setClientKeyOrigin] = useState<"provisioned" | "imported">("imported");
+  const [activeServerId, setActiveServerId] = useState<string | undefined>();
+  const [attemptAccepted, setAttemptAccepted] = useState(false);
+  const keyImportRevision = useRef(0);
+  const sessionRevision = useRef(0);
+  const expectedSession = useRef<string | undefined>(undefined);
+  const allowNativeRestore = useRef(true);
+  const nativeStatusRef = useRef<VpnStatus>({ state: "disconnected" });
+  const [nativeStatus, setNativeStatus] = useState<VpnStatus>({ state: "disconnected" });
+  const reconnectingSince = useRef<number | undefined>(undefined);
+  const [clientIssuer, setClientIssuer] = useState<string | null>(null);
   const [clientUserId, setClientUserId] = useState<string | null>(null);
   const [clientBusy, setClientBusy] = useState(false);
   const [clientNotice, setClientNotice] = useState<string | null>(null);
@@ -54,7 +72,6 @@ export default function HomeScreen() {
   const autoRefreshInFlight = useRef(false);
   const lastAutoRefreshAt = useRef(0);
   const [cameraPermission, requestCameraPermission] = useCameraPermissions();
-  const [noToVpnInput, setNoToVpnInput] = useState(DEFAULT_NO_TO_VPN_SETTINGS.suffixes.join(", "));
   const [noToVpnSiteInput, setNoToVpnSiteInput] = useState(DEFAULT_NO_TO_VPN_SETTINGS.sites.join(", "));
   const [noToVpnLoaded, setNoToVpnLoaded] = useState(false);
   const [noToVpnBusy, setNoToVpnBusy] = useState(false);
@@ -67,7 +84,7 @@ export default function HomeScreen() {
     try {
       const next = await refreshConfigs();
       setServers(next);
-      setSelected((current) => next.some((server) => server.id === current) ? current : next[0]?.id ?? null);
+      setSelected((current) => current === CLIENT_SERVER_ID || next.some((server) => server.id === current) ? current : next[0]?.id ?? null);
       setUpdatedAt(new Date());
     } catch {
       const cached = await readCachedConfigs();
@@ -96,8 +113,19 @@ export default function HomeScreen() {
     let active = true;
     const syncStatus = async () => {
       try {
+        const revision = sessionRevision.current;
         const status = await readVpnStatus();
-        if (active) {
+        if (active && revision === sessionRevision.current) {
+          if (allowNativeRestore.current && status.sessionId) expectedSession.current = status.sessionId;
+          allowNativeRestore.current = false;
+          nativeStatusRef.current = status;
+          setNativeStatus(status);
+          if (status.state === "reconnecting") reconnectingSince.current ??= Date.now();
+          else reconnectingSince.current = undefined;
+          if (status.sessionId && expectedSession.current === status.sessionId) {
+            setActiveServerId(status.profileId);
+            setAttemptAccepted(true);
+          }
           setVpnState(status.state);
           setVpnError(status.error ?? null);
         }
@@ -109,7 +137,7 @@ export default function HomeScreen() {
   }, []);
   useEffect(() => {
     let active = true;
-    void loadVpnDnsSettings().then((settings) => { if (active) { setVpnDns(settings); setVpnDnsInput(settings.servers.join(", ")); setVpnDnsLoaded(true); } });
+    void loadVpnDnsSettings().then((settings) => { if (active) { setVpnDns(settings); setCustomDnsInput(getVpnDnsProviderId(settings) === "custom" ? settings.servers.join(", ") : ""); setVpnDnsLoaded(true); } });
     return () => { active = false; };
   }, []);
   useEffect(() => {
@@ -117,7 +145,6 @@ export default function HomeScreen() {
     void loadNoToVpnSettings().then((settings) => {
       if (active) {
         setNoToVpnSettings(settings);
-        setNoToVpnInput(settings.suffixes.join(", "));
         setNoToVpnSiteInput(settings.sites.join(", "));
         setNoToVpnLoaded(true);
       }
@@ -127,16 +154,35 @@ export default function HomeScreen() {
   useEffect(() => {
     if (Platform.OS !== "android") return;
     let active = true;
-    void Promise.all([getClientUserId(), readStoredClientKey()]).then(([id, key]) => {
+    const revision = keyImportRevision.current;
+    void Promise.all([getClientUserId(), readStoredClientRecord()]).then(([id, record]) => {
       if (!active) return;
-      setClientUserId(id); setClientKey(key);
-      if (!key) void provisionClient("create").then((client) => {
-        if (active) { setClientUserId(client.userId); setClientKey(client.key); setClientNotice("Персональный ключ получен."); }
-      }).catch((error) => { if (active) setClientNotice(error instanceof Error ? error.message : "Не удалось получить ключ."); });
+      setClientUserId(id);
+      if (revision !== keyImportRevision.current) return;
+      setClientKey(record?.key ?? null); setClientKeyOrigin(record?.origin ?? "imported"); setClientIssuer(record?.serverId ?? null);
+      if (record && !nativeStatusRef.current.isRunning) setSelected(CLIENT_SERVER_ID);
+      if (!record) {
+        setClientBusy(true);
+        void provisionClient("create").then((client) => {
+          if (active && revision === keyImportRevision.current) {
+            setClientUserId(client.userId); setClientKey(client.key); setClientKeyOrigin("provisioned"); setClientIssuer(client.serverDomain ?? client.serverId);
+            if (!nativeStatusRef.current.isRunning) setSelected(CLIENT_SERVER_ID);
+            setClientNotice("Персональный ключ получен и добавлен в список серверов.");
+          }
+        }).catch((error) => { if (active) setClientNotice(error instanceof Error ? error.message : "Не удалось получить ключ."); }).finally(() => { if (active) setClientBusy(false); });
+      }
     }).catch(() => { if (active) setClientNotice("Не удалось подготовить идентификатор клиента."); });
     return () => { active = false; };
   }, []);
-  const currentServer = useMemo(() => servers.find((server) => server.id === selected), [servers, selected]);
+  const serverChoices = useMemo(() => availableServers(servers, clientKey, clientKeyOrigin), [servers, clientKey, clientKeyOrigin]);
+  const currentServer = useMemo(() => resolveSelectedServer(serverChoices, nativeStatus.isRunning ? activeServerId ?? selected : selected), [serverChoices, selected, activeServerId, nativeStatus.isRunning]);
+
+  useEffect(() => {
+    let current = true;
+    const timer = setTimeout(() => { setServerCountry(null); }, 0);
+    if (currentServer?.uri) void readServerCountry(currentServer.uri).then((country) => { if (current) setServerCountry(country); });
+    return () => { current = false; clearTimeout(timer); };
+  }, [currentServer?.uri]);
 
   const renewAndReconnectClient = useCallback(async (reason: string, automatic: boolean) => {
     const now = Date.now();
@@ -149,27 +195,43 @@ export default function HomeScreen() {
     if (automatic) lastAutoRefreshAt.current = now;
     setClientBusy(true);
     setClientNotice(reason);
+    const revision = sessionRevision.current;
+    const importRevision = keyImportRevision.current;
+    const sessionId = expectedSession.current;
+    const startedStatus = nativeStatusRef.current;
     try {
       const client = await provisionClient("recreate");
+      if (importRevision !== keyImportRevision.current) return;
       setClientUserId(client.userId);
-      setClientKey(client.key);
-      if (["connected", "reconnecting", "error"].includes(vpnState)) {
+      setClientKey(client.key); setClientKeyOrigin("provisioned"); setClientIssuer(client.serverDomain ?? client.serverId);
+      let shouldReconnect = false;
+      if (startedStatus.profileId === CLIENT_SERVER_ID && startedStatus.profileOrigin === "provisioned"
+          && ["connected", "reconnecting", "error"].includes(startedStatus.state)) {
         const dns = await loadVpnDnsSettings();
-        const domains = noToVpnSettings.enabled ? [...noToVpnSettings.suffixes, ...noToVpnSettings.sites] : [];
-        await replaceVpnConnection(client.key, domains, dns);
-        setVpnState("reconnecting");
+        const status = await readVpnStatus();
+        shouldReconnect = sessionIsCurrent(revision, sessionRevision.current, sessionId, status.sessionId)
+          && status.profileId === CLIENT_SERVER_ID && status.profileOrigin === "provisioned"
+          && ["connected", "reconnecting", "error"].includes(status.state);
+        if (shouldReconnect) {
+          const nextSessionId = Crypto.randomUUID();
+          expectedSession.current = nextSessionId;
+          const domains = noToVpnSettings.enabled ? noToVpnSettings.sites : [];
+          await replaceVpnConnection(client.key, domains, dns, { profileId: CLIENT_SERVER_ID, profileOrigin: "provisioned", sessionId: nextSessionId });
+          if (revision === sessionRevision.current) setVpnState("reconnecting");
+        }
       }
-      setClientNotice(`Персональный ключ обновлён${client.serverId === "sakuracraft" ? " через резервный сервер" : ""}; переподключаемся.`);
+      if (!nativeStatusRef.current.isRunning && revision === sessionRevision.current) setSelected(CLIENT_SERVER_ID);
+      setClientNotice(`Персональный ключ обновлён${client.serverId ? ` (${client.serverId})` : ""}${shouldReconnect ? "; переподключаемся." : " и доступен в списке серверов."}`);
     } catch (error) {
       setClientNotice(error instanceof Error ? error.message : "Не удалось обновить ключ и переподключиться.");
     } finally {
       autoRefreshInFlight.current = false;
       setClientBusy(false);
     }
-  }, [noToVpnSettings, vpnState]);
+  }, [noToVpnSettings]);
 
   useEffect(() => {
-    if (Platform.OS !== "android" || vpnState !== "connected" || !clientKey) return;
+    if (Platform.OS !== "android" || vpnState !== "connected" || !clientKey || !attemptAccepted || !canRecoverPersonalSession(nativeStatusRef.current, clientKeyOrigin)) return;
     const monitor = createLowSpeedMonitor();
     let active = true;
     let reading = false;
@@ -180,22 +242,26 @@ export default function HomeScreen() {
         if (!active) return;
         if (!sample) return;
         const decision = observeTraffic(monitor, sample, Date.now());
+        if (!canRecoverPersonalSession(nativeStatusRef.current, clientKeyOrigin) || expectedSession.current !== nativeStatusRef.current.sessionId) return;
         if (decision.shouldRecreate) {
           void renewAndReconnectClient("Скорость входящего трафика ниже 50 КБ/с более 20 секунд при активной передаче. Запрашиваем новый ключ…", true);
         }
       }).catch(() => { /* Sampling errors must never trigger a key rotation. */ }).finally(() => { reading = false; });
     }, 1000);
     return () => { active = false; clearInterval(timer); };
-  }, [vpnState, clientKey, renewAndReconnectClient]);
+  }, [vpnState, clientKey, clientKeyOrigin, nativeStatus.profileId, nativeStatus.profileOrigin, nativeStatus.sessionId, nativeStatus.hasUnderlyingInternet, attemptAccepted, renewAndReconnectClient]);
 
   useEffect(() => {
-    if (Platform.OS === "android" && vpnState === "error" && clientKey) {
+    const elapsed = reconnectingSince.current === undefined ? 0 : Date.now() - reconnectingSince.current;
+    if (Platform.OS === "android" && attemptAccepted && clientKey
+        && expectedSession.current === nativeStatus.sessionId
+        && shouldRecoverFailedSession(nativeStatus, clientKeyOrigin, elapsed)) {
       const timer = setTimeout(() => {
         void renewAndReconnectClient("Подключение не установлено. Один раз запрашиваем новый персональный ключ…", true);
       }, 0);
       return () => clearTimeout(timer);
     }
-  }, [vpnState, clientKey, renewAndReconnectClient]);
+  }, [nativeStatus, clientKey, clientKeyOrigin, attemptAccepted, renewAndReconnectClient]);
 
   const requestProvision = async (action: "create" | "recreate") => {
     if (action === "recreate") {
@@ -203,10 +269,12 @@ export default function HomeScreen() {
       return;
     }
     setClientBusy(true);
+    const revision = keyImportRevision.current;
     try {
       const client = await provisionClient(action);
-      setClientUserId(client.userId); setClientKey(client.key);
-      setClientNotice(`Ключ получен (${client.serverId === "sakuracraft" ? "резервный сервер" : "основной сервер"}).`);
+      if (revision !== keyImportRevision.current) return;
+      setClientUserId(client.userId); setClientKey(client.key); setClientKeyOrigin("provisioned"); setClientIssuer(client.serverDomain ?? client.serverId); setSelected(CLIENT_SERVER_ID);
+      setClientNotice(`Ключ получен (${client.serverId}).`);
     } catch (error) { setClientNotice(error instanceof Error ? error.message : "Не удалось получить ключ."); }
     finally { setClientBusy(false); }
   };
@@ -215,7 +283,8 @@ export default function HomeScreen() {
     try {
       const key = normalizeClientKey(await Clipboard.getStringAsync());
       if (!key) throw new Error("В буфере нет ссылки hy2:// или hysteria2://.");
-      setClientKey(await storeClientKey(key)); setClientNotice("Ключ сохранён в защищённом хранилище.");
+      keyImportRevision.current++; sessionRevision.current++; allowNativeRestore.current = false;
+      setClientKey(await storeClientKey(key)); setClientKeyOrigin("imported"); setClientIssuer(null); setSelected(CLIENT_SERVER_ID); setClientNotice("Ваш ключ сохранён и добавлен в список серверов.");
     } catch (error) { setClientNotice(error instanceof Error ? error.message : "Не удалось вставить ключ."); }
   };
 
@@ -229,38 +298,40 @@ export default function HomeScreen() {
     if (scanHandled) return;
     setScanHandled(true);
     try {
-      const key = await storeClientKey(data);
-      setClientKey(key); setClientNotice("Ключ из QR-кода сохранён.");
+      const normalized = normalizeClientKey(data);
+      if (!normalized) throw new Error("В QR-коде нет ключа Hysteria2.");
+      keyImportRevision.current++; sessionRevision.current++; allowNativeRestore.current = false;
+      const key = await storeClientKey(normalized);
+      setClientKey(key); setClientKeyOrigin("imported"); setClientIssuer(null); setSelected(CLIENT_SERVER_ID); setClientNotice("Ключ из QR-кода сохранён и добавлен в список серверов.");
     } catch (error) { setClientNotice(error instanceof Error ? error.message : "В QR-коде нет ключа Hysteria2."); }
     setScanVisible(false);
   };
 
-  const applyVpnDnsSettings = async () => {
-    const parsed = parseVpnDnsServers(vpnDnsInput, vpnDns.transport);
-    if (!parsed.ok) { setVpnDnsError(parsed.error); setVpnDnsNotice(null); return; }
+  const applyVpnDnsSettings = async (providerId: string) => {
     setVpnDnsBusy(true); setVpnDnsError(null); setVpnDnsNotice(null);
     try {
-      const next = { transport: vpnDns.transport, servers: parsed.servers };
+      const next = getVpnDnsSettingsForProvider(providerId);
       await saveVpnDnsSettings(next);
-      setVpnDns(next); setVpnDnsInput(next.servers.join(", "));
+      setVpnDns(next);
       setVpnDnsNotice(vpnState === "connected" ? "DNS сохранён; переподключитесь, чтобы применить его к Go-ядру." : "DNS сохранён и будет применён при следующем подключении.");
     } catch (error) { setVpnDnsError(error instanceof Error ? error.message : "Не удалось сохранить DNS."); }
     finally { setVpnDnsBusy(false); }
   };
 
+  const applyCustomDns = async () => {
+    const parsed = getCustomVpnDnsSettings(customDnsInput);
+    if (!parsed.ok) { setVpnDnsError(parsed.error); return; }
+    setVpnDnsBusy(true); setVpnDnsError(null);
+    try {
+      await saveVpnDnsSettings(parsed.settings);
+      setVpnDns(parsed.settings); setDnsPickerVisible(false);
+      setVpnDnsNotice("Свой DNS сохранён и будет применён при следующем подключении.");
+    } catch (error) { setVpnDnsError(error instanceof Error ? error.message : "Не удалось сохранить DNS."); }
+    finally { setVpnDnsBusy(false); }
+  };
+
   const addDnsPreset = (presetId: string) => {
-    const preset = PUBLIC_DNS_PRESETS.find((entry) => entry.id === presetId);
-    const additions = preset?.servers[vpnDns.transport];
-    if (!preset || !additions) return;
-    const existing = vpnDnsInput.split(/[\s,;]+/u).map((item) => item.trim()).filter(Boolean);
-    const merged = [...new Set([...existing, ...additions])];
-    if (merged.length > 8) {
-      setVpnDnsError("В списке может быть не более 8 DNS-серверов. Удалите лишние адреса или выберите другой транспорт.");
-      return;
-    }
-    setVpnDnsInput(merged.join(", "));
-    setVpnDnsError(null);
-    setVpnDnsNotice(`${preset.name} добавлен. Нажмите «Сохранить DNS», чтобы применить настройку.`);
+    void applyVpnDnsSettings(presetId);
     setDnsPickerVisible(false);
   };
 
@@ -274,28 +345,21 @@ export default function HomeScreen() {
       setNoToVpnNotice(null);
       return;
     }
-    const parsed = parseDomainSuffixes(noToVpnInput);
-    if (!parsed.ok) {
-      setNoToVpnError(parsed.error);
-      setNoToVpnNotice(null);
-      return;
-    }
     const parsedSites = parseNoToVpnSites(noToVpnSiteInput);
     if (!parsedSites.ok) { setNoToVpnError(parsedSites.error); setNoToVpnNotice(null); return; }
-    if (new Set([...parsed.suffixes, ...parsedSites.domains]).size > MAX_NO_TO_VPN_RULES) {
-      setNoToVpnError(`Можно сохранить не более ${MAX_NO_TO_VPN_RULES} правил NoToVPN суммарно.`);
+    if (parsedSites.domains.length > MAX_NO_TO_VPN_RULES) {
+      setNoToVpnError(`Можно сохранить не более ${MAX_NO_TO_VPN_RULES} сайтов NoToVPN.`);
       setNoToVpnNotice(null);
       return;
     }
 
-    const next = { enabled, suffixes: parsed.suffixes, sites: parsedSites.domains };
+    const next = { enabled, suffixes: [], sites: parsedSites.domains };
     setNoToVpnBusy(true);
     setNoToVpnError(null);
     setNoToVpnNotice(null);
     try {
       await saveNoToVpnSettings(next);
       setNoToVpnSettings(next);
-      setNoToVpnInput(parsed.suffixes.join(", "));
       setNoToVpnSiteInput(parsedSites.domains.join(", "));
       setNoToVpnNotice(enabled
         ? "NoToVPN включён только для указанных доменов; правила применятся после переподключения VPN."
@@ -307,6 +371,13 @@ export default function HomeScreen() {
     }
   };
 
+  const stopVpn = async () => {
+    sessionRevision.current++; allowNativeRestore.current = false; expectedSession.current = undefined;
+    setAttemptAccepted(false); setVpnState("disconnecting");
+    try { await disconnectVpn(); setVpnError(null); setActiveServerId(undefined); }
+    catch (error) { Alert.alert("Не удалось отключить VPN", error instanceof Error ? error.message : "Повторите попытку."); }
+  };
+
   const handleVpnToggle = async () => {
     if (Platform.OS !== "android") {
       setVpnError("VPN работает только в установленной нативной Android-сборке. Web Preview и Expo Go не могут запустить системный VpnService.");
@@ -314,42 +385,41 @@ export default function HomeScreen() {
     }
     if (vpnState === "disconnecting") return;
     if (vpnState === "connected" || vpnState === "connecting" || vpnState === "reconnecting") {
-      setVpnState("disconnecting");
-      try { await disconnectVpn(); setVpnError(null); }
-      catch (error) { Alert.alert("Не удалось отключить VPN", error instanceof Error ? error.message : "Повторите попытку."); }
+      await stopVpn();
       return;
     }
     if (!currentServer) {
-      Alert.alert("Нет серверов", "Сначала загрузите доступные конфигурации Hysteria2.");
+      setVpnError(clientBusy ? "Дождитесь получения персонального ключа или вставьте свой ключ." : "Получите персональный ключ или вставьте свой ключ. Обновление публичных серверов не обязательно.");
       return;
     }
     if (!noToVpnLoaded) {
       setNoToVpnError("Параметры NoToVPN ещё загружаются. Повторите через мгновение.");
       return;
     }
-    const parsedSuffixes = parseDomainSuffixes(noToVpnInput);
-    if (!parsedSuffixes.ok) {
-      setNoToVpnError(parsedSuffixes.error);
-      return;
-    }
     const parsedSites = parseNoToVpnSites(noToVpnSiteInput);
     if (!parsedSites.ok) { setNoToVpnError(parsedSites.error); return; }
-    if (new Set([...parsedSuffixes.suffixes, ...parsedSites.domains]).size > MAX_NO_TO_VPN_RULES) {
-      setNoToVpnError(`Можно сохранить не более ${MAX_NO_TO_VPN_RULES} правил NoToVPN суммарно.`);
-      return;
-    }
+    const revision = ++sessionRevision.current;
+    allowNativeRestore.current = false;
+    setAttemptAccepted(false);
     setVpnState("connecting");
     setVpnError(null);
     try {
-      const nextSettings = { ...noToVpnSettings, suffixes: parsedSuffixes.suffixes, sites: parsedSites.domains };
+      const nextSettings = { ...noToVpnSettings, suffixes: [], sites: parsedSites.domains };
       await saveNoToVpnSettings(nextSettings);
       setNoToVpnSettings(nextSettings);
-      setNoToVpnInput(parsedSuffixes.suffixes.join(", "));
       setNoToVpnSiteInput(parsedSites.domains.join(", "));
       const dns = await loadVpnDnsSettings();
-      await connectVpn(clientKey ?? currentServer.uri, noToVpnSettings.enabled ? [...parsedSuffixes.suffixes, ...parsedSites.domains] : [], dns);
+      if (revision !== sessionRevision.current) return;
+      const sessionId = Crypto.randomUUID();
+      expectedSession.current = sessionId;
+      setActiveServerId(currentServer.id);
+      await connectVpn(currentServer.uri, noToVpnSettings.enabled ? parsedSites.domains : [], dns, {
+        profileId: currentServer.id, profileOrigin: currentServer.id === CLIENT_SERVER_ID ? clientKeyOrigin : "feed", sessionId,
+      });
+      if (revision === sessionRevision.current) setAttemptAccepted(true);
     }
     catch (error) {
+      if (revision !== sessionRevision.current) return;
       const message = error instanceof Error ? error.message : "Проверьте конфигурацию и повторите попытку.";
       setVpnState("error");
       setVpnError(message);
@@ -420,29 +490,32 @@ export default function HomeScreen() {
           <VpnPlanet onPress={() => void handleVpnToggle()} connected={vpnState === "connected"} label={active ? "Отключить VPN" : "Подключить VPN"} />
           <Text style={styles.heroTitle}>{vpnState === "connected" ? "Защищённое соединение" : vpnState === "error" ? "Подключение не удалось" : "Подключиться к VPN"}</Text>
           <Text style={styles.heroSub}>{vpnError ?? (vpnState === "connected" ? "Туннель Hysteria2 активен" : vpnState === "disconnecting" ? "Закрываем туннель…" : active ? "Ожидаем ответа сервера…" : "Нажмите, чтобы начать защищённое соединение")}</Text>
+          {vpnState === "error" ? <Pressable onPress={() => void stopVpn()} style={styles.actionSecondary}><Text style={styles.actionSecondaryText}>Сбросить ошибку и отключить VPN</Text></Pressable> : null}
         </View>
 
         <View style={styles.sectionHead}><Text style={styles.sectionTitle}>Сервер</Text><Pressable onPress={() => void updateFeed()}><Text style={styles.blueText}>{refreshing ? "Проверяем…" : "Обновить"}</Text></Pressable></View>
         <Pressable style={styles.serverCard} onPress={() => {
           if (active) { Alert.alert("Сначала отключите VPN", "Чтобы сменить сервер, сначала остановите текущее соединение."); return; }
-          if (servers.length > 1) setConfigPickerVisible(true);
+          if (serverChoices.length > 0) setConfigPickerVisible(true);
         }} accessibilityRole="button" accessibilityLabel="Выбрать конфигурацию сервера">
           <View style={styles.flag}><MaterialCommunityIcons name="server-network-outline" size={21} color={COLORS.blue} /></View>
-          <View style={{ flex: 1 }}><Text style={styles.serverName}>{currentServer?.name ?? (refreshing ? "Загружаем список…" : "Нет доступных серверов")}</Text><Text style={styles.serverDetail}>{currentServer ? `#${String(servers.findIndex((server) => server.id === currentServer.id) + 1).padStart(2, "0")} · ` : ""}{servers.length} {servers.length === 1 ? "сервер" : "серверов"} · Hysteria2</Text></View>
+          <View style={{ flex: 1 }}><Text style={styles.serverName}>{currentServer?.name ?? (refreshing ? "Загружаем список…" : "Нет доступных серверов")}</Text><Text style={styles.serverDetail}>{currentServer ? `#${String(serverChoices.findIndex((server) => server.id === currentServer.id) + 1).padStart(2, "0")} · ` : ""}{serverChoices.length} {serverChoices.length === 1 ? "сервер" : "серверов"} · {serverCountry ?? "локация неизвестна"} · Hysteria2</Text></View>
           {refreshing ? <ActivityIndicator color={COLORS.blue} /> : <MaterialCommunityIcons name="chevron-right" size={23} color={COLORS.muted} />}
         </Pressable>
         <View style={[styles.supportCard, { marginTop: 10, padding: 13 }]}>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}><MaterialCommunityIcons name="key-chain-variant" size={19} color={COLORS.blue} /><Text style={[styles.sectionTitle, { flex: 1, fontSize: 14 }]}>Персональный ключ Hysteria2</Text>{clientBusy ? <ActivityIndicator color={COLORS.blue} size="small" /> : null}</View>
-          <Text style={styles.serverDetail}>{clientKey ? `USER_ID: ${clientUserId ?? "…"} · ключ сохранён` : "Персональный ключ загружается через API CyberVPN."}</Text>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}><MaterialCommunityIcons name="key-chain-variant" size={19} color={COLORS.blue} /><Text style={[styles.sectionTitle, { flex: 1, fontSize: 14 }]}>Персональный ключ Hysteria2 / AnyTLS</Text>{clientBusy ? <ActivityIndicator color={COLORS.blue} size="small" /> : null}</View>
+          <Text style={styles.footnote}>Hysteria2 поддерживается. AnyTLS требует отдельного ядра и пока недоступен.</Text>
+          <Text style={styles.serverDetail}>{clientKey ? `USER_ID: ${clientUserId ?? "…"} · ключ сохранён` : "Получите ключ через API или вставьте свой; публичный список не обязателен."}</Text>
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 7, marginTop: 9 }}>
-            <Pressable onPress={() => void requestProvision(clientKey ? "recreate" : "create")} disabled={clientBusy} style={{ paddingVertical: 7, paddingHorizontal: 10, backgroundColor: COLORS.pale, borderRadius: 9 }}><Text style={{ color: COLORS.blue, fontWeight: "700", fontSize: 11 }}>{clientKey ? "Новый ключ" : "Повторить"}</Text></Pressable>
+            <Pressable onPress={() => void requestProvision(clientKey ? "recreate" : "create")} disabled={clientBusy} style={{ paddingVertical: 7, paddingHorizontal: 10, backgroundColor: COLORS.pale, borderRadius: 9 }}><Text style={{ color: COLORS.blue, fontWeight: "700", fontSize: 11 }}>{clientKey ? "Пересоздать ключ" : "Получить ключ"}</Text></Pressable>
             <Pressable onPress={() => void pasteClientKey()} style={{ paddingVertical: 7, paddingHorizontal: 10, backgroundColor: COLORS.pale, borderRadius: 9 }}><Text style={{ color: COLORS.blue, fontWeight: "700", fontSize: 11 }}>Вставить</Text></Pressable>
             <Pressable onPress={() => void openQrScanner()} style={{ paddingVertical: 7, paddingHorizontal: 10, backgroundColor: COLORS.pale, borderRadius: 9 }}><Text style={{ color: COLORS.blue, fontWeight: "700", fontSize: 11 }}>Сканировать QR</Text></Pressable>
             {clientKey ? <Pressable onPress={() => setQrVisible(true)} style={{ paddingVertical: 7, paddingHorizontal: 10, backgroundColor: COLORS.pale, borderRadius: 9 }}><Text style={{ color: COLORS.blue, fontWeight: "700", fontSize: 11 }}>Показать QR</Text></Pressable> : null}
           </View>
+          {clientIssuer ? <Text style={styles.serverDetail}>Сервер выдачи: {clientIssuer}. Пересоздание запрашивается у него.</Text> : null}
           {clientNotice ? <Text style={[styles.footnote, { marginTop: 6 }]}>{clientNotice}</Text> : null}
         </View>
-        <Text style={styles.feedNote}>{feedError ? "Не удалось проверить README. Показан сохранённый список, если он есть." : updatedAt ? `Список проверен ${updatedAt.toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" })}` : "Источник: sociocyber1/txt · README.md"}</Text>
+        <Text style={styles.feedNote}>{feedError ? "Публичный список недоступен. Персональный и свой ключ работают независимо от него." : updatedAt ? `Список проверен ${updatedAt.toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" })}` : "Источник: sociocyber1/txt · README.md"}</Text>
 
         <Pressable onPress={() => { setSupportNotice(null); setSupportVisible(true); }} style={styles.supportCard} accessibilityRole="button">
           <View style={styles.supportIntro}><MaterialCommunityIcons name="heart-outline" size={27} color={COLORS.blue} /><View style={{ flex: 1 }}><Text style={styles.supportTitle}>Поддержать автора</Text><Text style={styles.supportSub}>Показать реквизиты</Text></View><MaterialCommunityIcons name="chevron-right" size={23} color={COLORS.muted} /></View>
@@ -461,20 +534,11 @@ export default function HomeScreen() {
         <View style={[styles.supportCard, { marginTop: 12 }]}>
           <Text style={styles.sectionTitle}>DNS через VPN</Text>
           <Text style={[noToVpnStyles.description, { marginTop: 5 }]}>Обычные DNS-запросы идут через Hysteria-туннель к Go-ядру; прямого DNS fallback здесь нет.</Text>
-          <View style={{ flexDirection: "row", gap: 6, marginTop: 12 }}>
-            {(["udp", "tcp", "tls", "https"] as VpnDnsTransport[]).map((transport) => (
-              <Pressable key={transport} onPress={() => { setVpnDns((current) => ({ ...current, transport })); setVpnDnsError(null); }} disabled={!vpnDnsLoaded || vpnDnsBusy || active} style={{ flex: 1, paddingVertical: 9, borderRadius: 10, alignItems: "center", backgroundColor: vpnDns.transport === transport ? COLORS.pale : "#F4F8FC", borderWidth: 1, borderColor: vpnDns.transport === transport ? COLORS.blue : COLORS.line }}>
-                <Text style={{ color: vpnDns.transport === transport ? COLORS.blue : COLORS.muted, fontSize: 11, fontWeight: "700" }}>{transport === "tls" ? "DoT" : transport === "https" ? "DoH" : transport.toUpperCase()}</Text>
-              </Pressable>
-            ))}
-          </View>
-          <Pressable onPress={() => setDnsPickerVisible(true)} disabled={!vpnDnsLoaded || vpnDnsBusy || active} style={[noToVpnStyles.saveButton, { marginTop: 8 }]} accessibilityRole="button">
-            <Text style={noToVpnStyles.saveText}>Добавить публичный DNS</Text>
+          <Text style={[noToVpnStyles.description, { marginTop: 10 }]}>DNS-запросы отправляются Go-ядром внутри Hysteria-туннеля к выбранному провайдеру. Сам факт VPN-соединения при этом не скрывается.</Text>
+          <Pressable onPress={() => setDnsPickerVisible(true)} disabled={!vpnDnsLoaded || vpnDnsBusy || active} style={[noToVpnStyles.saveButton, { marginTop: 10 }]} accessibilityRole="button">
+            <Text style={noToVpnStyles.saveText}>{PUBLIC_DNS_PRESETS.find((preset) => preset.id === getVpnDnsProviderId(vpnDns))?.name ?? (getVpnDnsProviderId(vpnDns) === "custom" ? `Свой DNS · ${vpnDns.servers.join(", ")}` : "Выбрать DNS-сервер")} · Изменить</Text>
           </Pressable>
-          <TextInput value={vpnDnsInput} onChangeText={(value) => { setVpnDnsInput(value); setVpnDnsError(null); setVpnDnsNotice(null); }} editable={vpnDnsLoaded && !vpnDnsBusy && !active} placeholder={vpnDns.transport === "https" ? "https://dns.google/dns-query" : vpnDns.transport === "tls" ? "dns.google, one.one.one.one" : "8.8.8.8, 8.8.4.4"} placeholderTextColor="#9AA7B7" multiline autoCapitalize="none" autoCorrect={false} style={noToVpnStyles.input} accessibilityLabel="Серверы DNS, используемые в VPN-туннеле" />
-          <Pressable onPress={() => void applyVpnDnsSettings()} disabled={!vpnDnsLoaded || vpnDnsBusy || active} style={({ pressed }) => [noToVpnStyles.saveButton, pressed && { opacity: 0.8 }, (!vpnDnsLoaded || vpnDnsBusy || active) && { opacity: 0.5 }]} accessibilityRole="button">
-            {vpnDnsBusy ? <ActivityIndicator color={COLORS.blue} /> : <Text style={noToVpnStyles.saveText}>Сохранить DNS</Text>}
-          </Pressable>
+          {vpnDnsBusy ? <ActivityIndicator color={COLORS.blue} style={{ marginTop: 8 }} /> : null}
           {vpnDnsError ? <Text style={noToVpnStyles.error}>{vpnDnsError}</Text> : null}
           {vpnDnsNotice ? <Text style={noToVpnStyles.notice}>{vpnDnsNotice}</Text> : null}
         </View>
@@ -493,31 +557,19 @@ export default function HomeScreen() {
               accessibilityLabel="Включить или выключить NoToVPN"
             />
           </View>
-          <Text style={[noToVpnStyles.description, { marginTop: 10 }]}>Список пуст по умолчанию. Добавляйте только нужные вам зоны и сайты.</Text>
-          <TextInput
-            value={noToVpnInput}
-            onChangeText={(value) => { setNoToVpnInput(value); setNoToVpnError(null); setNoToVpnNotice(null); }}
-            editable={noToVpnLoaded && !noToVpnBusy && vpnState === "disconnected"}
-            placeholder="Например: .ru, .kz, .eu"
-            placeholderTextColor="#9AA7B7"
-            multiline
-            autoCapitalize="none"
-            autoCorrect={false}
-            style={noToVpnStyles.input}
-            accessibilityLabel="Доменные суффиксы для обхода VPN"
-          />
-          <Text style={[noToVpnStyles.description, { marginTop: 12 }]}>NoToVPN List · отдельные сайты (без https:// и пути; *.site.ru включает поддомены)</Text>
+          <Text style={[noToVpnStyles.description, { marginTop: 10 }]}>Список сайтов подготовлен как стартовый пример. NoToVPN выключен, пока вы сами его не включите.</Text>
+          <Text style={[noToVpnStyles.description, { marginTop: 12 }]}>Сайты (без https:// и пути; домен с точкой в начале включает поддомены)</Text>
           <TextInput
             value={noToVpnSiteInput}
             onChangeText={(value) => { setNoToVpnSiteInput(value); setNoToVpnError(null); setNoToVpnNotice(null); }}
             editable={noToVpnLoaded && !noToVpnBusy && vpnState === "disconnected"}
-            placeholder="gosuslugi.ru, nalog.gov.ru"
+            placeholder="vk.ru, mail.ru, yandex.ru"
             placeholderTextColor="#9AA7B7"
             multiline
             autoCapitalize="none"
             autoCorrect={false}
             style={noToVpnStyles.input}
-            accessibilityLabel="Точные сайты для обхода VPN"
+            accessibilityLabel="Сайты для обхода VPN; домены с точкой в начале включают поддомены"
           />
           <Pressable
             onPress={() => void applyNoToVpnSettings(noToVpnSettings.enabled)}
@@ -528,7 +580,7 @@ export default function HomeScreen() {
             {noToVpnBusy ? <ActivityIndicator color={COLORS.blue} /> : <Text style={noToVpnStyles.saveText}>Сохранить исключения</Text>}
           </Pressable>
           <Text style={noToVpnStyles.helper}>
-            Правило влияет только на совпавший домен. Его DNS-запросы идут напрямую через DNS физической сети; при активном Android Private DNS используется DoT, если имя сервера доступно, иначе — зашифрованный DoH. Ответы A/AAAA дают IP для прямой TCP/UDP-маршрутизации. DNS-провайдер видит эти запросы.
+            DNS-запросы обычного VPN-трафика идут внутри Hysteria-туннеля. Для NoToVPN исключений домен разрешается напрямую через DNS физической сети; этот DNS-запрос не проходит через VPN.
           </Text>
           <Text style={noToVpnStyles.warning}>
             Исключение сопоставляет домен через DNS и направляет напрямую только IP, полученные для него. Маршрут выбирается по IP из DNS-ответа: общий CDN-IP может временно обходить VPN и для других доменов до истечения TTL. Приложения с собственным DoH могут не раскрыть домен. Это не строгий доменный firewall.
@@ -545,18 +597,22 @@ export default function HomeScreen() {
           <View style={styles.pickerSheet}>
             <View style={styles.handle} />
             <View style={styles.pickerHeader}>
-              <View style={{ flex: 1 }}><Text style={styles.sheetTitle}>Бесплатные публичные DNS</Text><Text style={styles.pickerCount}>Транспорт: {vpnDns.transport.toUpperCase()} · адреса добавятся в список</Text></View>
+              <View style={{ flex: 1 }}><Text style={styles.sheetTitle}>Бесплатные публичные DNS</Text><Text style={styles.pickerCount}>Выберите один публичный DNS-сервер</Text></View>
               <Pressable onPress={() => setDnsPickerVisible(false)} style={styles.pickerClose} accessibilityRole="button" accessibilityLabel="Закрыть"><MaterialCommunityIcons name="close" size={20} color={COLORS.muted} /></Pressable>
             </View>
             <ScrollView style={styles.pickerList} contentContainerStyle={{ paddingBottom: 8 }} showsVerticalScrollIndicator keyboardShouldPersistTaps="handled">
-              {PUBLIC_DNS_PRESETS.map((preset) => {
-                const servers = preset.servers[vpnDns.transport] ?? [];
-                return <Pressable key={preset.id} onPress={() => addDnsPreset(preset.id)} style={({ pressed }) => [styles.dnsPresetRow, pressed && { opacity: 0.82 }]} accessibilityRole="button">
-                  <View style={{ flex: 1 }}><Text style={styles.serverName}>{preset.name}</Text><Text style={styles.serverDetail}>{preset.detail}</Text><Text style={styles.dnsPresetServers}>{servers.join(" · ")}</Text></View>
-                  <MaterialCommunityIcons name="plus-circle-outline" size={22} color={COLORS.blue} />
-                </Pressable>;
-              })}
-              <Text style={styles.pickerCount}>Провайдер DNS будет видеть DNS-запросы. Выбранный DNS используется ядром VPN.</Text>
+              {PUBLIC_DNS_PRESETS.map((preset) => <Pressable key={preset.id} onPress={() => addDnsPreset(preset.id)} style={({ pressed }) => [styles.dnsPresetRow, pressed && { opacity: 0.82 }]} accessibilityRole="button">
+                <View style={{ flex: 1 }}><Text style={styles.serverName}>{preset.name}{getVpnDnsProviderId(vpnDns) === preset.id ? " · выбран" : ""}</Text><Text style={styles.serverDetail}>{preset.detail}</Text><Text style={styles.dnsPresetServers}>{preset.servers.join(" · ")}</Text></View>
+                <MaterialCommunityIcons name={getVpnDnsProviderId(vpnDns) === preset.id ? "check-circle" : "chevron-right"} size={22} color={COLORS.blue} />
+              </Pressable>)}
+              <View style={{ marginTop: 16 }}>
+                <Text style={styles.serverName}>Свой DNS-сервер</Text>
+                <Text style={styles.pickerCount}>Один или два IP-адреса IPv4/IPv6 через запятую. Например: 1.1.1.1, 8.8.8.8</Text>
+                <TextInput value={customDnsInput} onChangeText={(text) => { setCustomDnsInput(text); setVpnDnsError(null); }} autoCapitalize="none" autoCorrect={false} placeholder="IP-адрес DNS" style={noToVpnStyles.input} accessibilityLabel="Свой DNS-сервер: IP-адрес" />
+                <Pressable disabled={vpnDnsBusy || active} onPress={() => void applyCustomDns()} style={noToVpnStyles.saveButton}><Text style={noToVpnStyles.saveText}>Сохранить свой DNS</Text></Pressable>
+                {vpnDnsError ? <Text style={noToVpnStyles.error}>{vpnDnsError}</Text> : null}
+              </View>
+              <Text style={styles.pickerCount}>DNS-содержимое проходит внутри VPN-туннеля до Go-ядра, затем запрос отправляется выбранному провайдеру.</Text>
             </ScrollView>
           </View>
         </View>
@@ -568,11 +624,11 @@ export default function HomeScreen() {
           <View style={styles.pickerSheet}>
             <View style={styles.handle} />
             <View style={styles.pickerHeader}>
-              <View style={{ flex: 1 }}><Text style={styles.sheetTitle}>Выбор конфигурации</Text><Text style={styles.pickerCount}>{servers.length} серверов · выберите один</Text></View>
+              <View style={{ flex: 1 }}><Text style={styles.sheetTitle}>Выбор конфигурации</Text><Text style={styles.pickerCount}>{serverChoices.length} серверов · выберите один</Text></View>
               <Pressable onPress={() => setConfigPickerVisible(false)} style={styles.pickerClose} accessibilityRole="button" accessibilityLabel="Закрыть"><MaterialCommunityIcons name="close" size={20} color={COLORS.muted} /></Pressable>
             </View>
             <ScrollView style={styles.pickerList} contentContainerStyle={{ paddingBottom: 8 }} showsVerticalScrollIndicator keyboardShouldPersistTaps="handled">
-              {servers.map((server, index) => {
+              {serverChoices.map((server, index) => {
                 const isSelected = server.id === selected;
                 return <Pressable key={server.id} onPress={() => { setSelected(server.id); setConfigPickerVisible(false); }} style={({ pressed }) => [styles.pickerRow, isSelected && styles.pickerRowSelected, pressed && { opacity: 0.82 }]} accessibilityRole="button" accessibilityState={{ selected: isSelected }}>
                   <View style={[styles.pickerIndex, isSelected && styles.pickerIndexSelected]}><Text style={[styles.pickerIndexText, isSelected && { color: COLORS.green }]}>{String(index + 1).padStart(2, "0")}</Text></View>

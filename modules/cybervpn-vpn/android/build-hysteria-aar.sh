@@ -4,6 +4,12 @@ set -euo pipefail
 MODULE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 GO_VERSION="1.26.8"
 HYSTERIA_COMMIT="$(tr -d '[:space:]' < "$MODULE_DIR/hysteria-upstream-commit.txt")"
+# Emulator CI opts in to android/amd64 (Android x86_64); releases stay ARM-only.
+GOMOBILE_TARGETS="${CYBERVPN_GOMOBILE_TARGETS:-android/arm64,android/arm}"
+if [[ ! "$GOMOBILE_TARGETS" =~ ^android/(arm64|arm|amd64)(,android/(arm64|arm|amd64))*$ ]]; then
+  echo 'CYBERVPN_GOMOBILE_TARGETS must be a comma-separated list of android/arm64, android/arm, or android/amd64.' >&2
+  exit 2
+fi
 TOOL_DIR="$MODULE_DIR/.toolchain"
 GO_ROOT="$TOOL_DIR/go"
 UPSTREAM_DIR="$MODULE_DIR/upstream"
@@ -65,7 +71,7 @@ fi
 
 cd "$GOLIB_DIR"
 "$GOBIN/gomobile" bind \
-  -target=android/arm64,android/arm \
+  -target="$GOMOBILE_TARGETS" \
   -androidapi 29 \
   -tags with_gvisor \
   '-ldflags=-s -w -checklinkname=0' \

@@ -5,11 +5,11 @@ CyberVPN is a Russian-language Android VPN client built with Expo/React Native a
 <p align="center">
   <img src="docs/images/app-icon.png" alt="CyberVPN app icon" width="112" />
 </p>
-<p align="center"><strong>Personal Hysteria2 keys · per-app firewall · configurable DNS and routing</strong></p>
+<p align="center"><strong>Personal Hysteria2 keys · app exclusions · simple DNS and routing</strong></p>
 
 ### Screenshots — Web Preview
 
-These are mobile-sized captures of the **Web Preview**, not screenshots from an installed Android device. All three PNG files use the same 390 × 844 px dimensions. Preview has no loaded server list in this environment; it does not demonstrate VPN connectivity, camera scanning, Android firewall behavior, or live tunnel flows. Those require a successful APK build and testing on Android.
+These are mobile-sized captures of the **Web Preview**, not screenshots from an installed Android device. All three PNG files use the same 390 × 844 px dimensions. Preview has no loaded server list in this environment; it does not demonstrate VPN connectivity, camera scanning, Android firewall behavior, or live tunnel flows. These older captures predate the new app-exclusions screen. Current native screenshots are replaced only after a successful emulator test, not fabricated from Preview.
 
 | VPN | Firewall | Connections |
 |---|---|---|
@@ -25,7 +25,7 @@ This short clip uses screenshots from the mobile Preview to show the VPN, Firewa
 
 1. Open the [latest GitHub Release](https://github.com/sociocyber1/CyberVPN-Android/releases/latest) and download **`CyberVPN.apk`** when it is attached to the release.
 2. On the Android device, open the downloaded APK. If Android asks, allow the browser or file manager to install unknown apps, then retry the installer.
-3. Open CyberVPN, choose a server, and tap **Подключиться к VPN** (Connect to VPN).
+3. Open CyberVPN and wait for a personal key, or paste/scan your own Hysteria2 key. It appears in the server list independently of the public README. Choose it and tap **Подключиться к VPN** (Connect to VPN).
 4. Accept Android's system VPN connection request. Android displays the active VPN key/status icon while the tunnel is running.
 
 CyberVPN targets **Android 10 / API 29 or later**. The native Hysteria2 core is built for `arm64-v8a` and `armeabi-v7a`. This project distributes APKs through GitHub Releases; it is not currently listed in Google Play.
@@ -37,33 +37,37 @@ To upgrade, install the APK from the newer release over the existing copy. If An
 ### VPN connection and server configuration
 
 - Connects through Android's native `VpnService`; the Go core is built from a pinned Hysteria2 source revision.
-- Downloads `hy2://` server URIs from the configured [sociocyber1/txt README](https://github.com/sociocyber1/txt/blob/main/README.md) when the app starts and keeps a local cache for fallback when refreshing fails.
+- Downloads `hy2://` and `hysteria2://` server URIs from the configured [sociocyber1/txt README](https://github.com/sociocyber1/txt/blob/main/README.md) when the app starts and keeps a local cache for fallback when refreshing fails.
 - Shows the connection state reported by the Android service rather than assuming a tap succeeded.
 - Requests VPN consent through Android's system dialog; the user can disconnect from the app at any time except when Android lockdown policy requires an active always-on VPN.
-- On Android, creates a random per-install `USER_ID`, stored in Android SecureStore, and requests a client key through the CyberVPN backend. The backend tries the HTTPS `api.sociocyber.site` endpoint first and `api.sakuracraft.tech` as a fallback. The upstream `X-API-Key` stays server-side and is not packaged in the APK.
-- Stores the personal Hysteria2 URI in SecureStore. The user can replace a key, paste one from the clipboard, scan a QR code, or display the current key as a QR code; displayed QR data is generated locally.
-- While a connected Android session actively transfers bytes, the app measures Hysteria2's native cumulative byte counters. If incoming speed stays below 50 KiB/s for 20 seconds while traffic is still moving, it requests a replacement key and asks the native service to drain and reconnect the tunnel. Idle time is excluded; automatic key refresh is throttled to avoid a repeated failure loop. A connection error also permits one guarded refresh.
-- Provisioning response formats and actual upstream reachability still need confirmation against the provider's documented API or a safe non-mutating check. Create/recreate endpoints are not exercised during build tests because either request can create or alter a server-side account.
+- On Android, creates a random per-install `USER_ID`, stored in Android SecureStore, and requests a client key through the CyberVPN backend. The backend tries HTTPS `api-s1.sociocyber.site`, `api-s2.sociocyber.site`, then `api-s3.sociocyber.site`. It stores the issuer with the key and sends recreate only there; if unavailable, it creates an account on another server (databases are independent). The upstream `X-API-Key` stays server-side and is not packaged in the APK.
+- Stores key, origin and issuer together in SecureStore. Paste/scan a key or use **Пересоздать ключ** for a personal key; displayed QR data is generated locally. Imported keys are not automatically replaced on errors. Choosing a public server does not silently substitute the personal key.
+- While a connected Android session actively transfers bytes, the app measures Hysteria2's native cumulative byte counters. If incoming speed stays below 50 KiB/s for 20 seconds while traffic is still moving, it requests a replacement key and asks the native service to drain and reconnect the tunnel. Idle time is excluded; automatic key refresh is throttled to avoid a repeated failure loop. An accepted personal session error or sustained reconnecting for 25 seconds permits one guarded refresh when a physical Internet-capable network is present. Disconnect/import/new connect cancels stale reconnect continuations.
+- Create/recreate HTTPS responses were checked with a separate test USER_ID. This is an API check, not an Android VPN test. Production API deployment and emulator evidence are checked separately before release.
+
+The server card shows approximate IP-based country when available. Lookup failure never prevents connecting; only endpoint IP metadata is sent to the geolocation provider, not a VPN key or USER_ID.
+
+**Protocols:** the current native core supports Hysteria2. The UI heading mentions AnyTLS, but AnyTLS connections are not supported until a separate compatible core is integrated.
 
 ### DNS settings
 
-Choose custom DNS upstreams for requests sent through the tunnel: UDP, TCP, DNS-over-TLS (DoT), or DNS-over-HTTPS (DoH). The app supports up to eight configured upstream addresses. The selected DNS setup is saved locally and used by the native Go core after reconnection.
+Choose Google Public DNS, Cloudflare, Quad9, OpenDNS, DNS.SB, DNS4EU Unfiltered or AdGuard Default, or save one/two custom IPv4/IPv6 resolver IPs. DNS4EU Unfiltered still applies court-ordered blocks; AdGuard Default filters ads/tracking/phishing. The Go resolver sends ordinary DNS requests to the selected resolver inside the encrypted Hysteria tunnel; the access provider can see the VPN connection and its endpoint, but not the DNS message contents carried inside that tunnel. This does not hide other metadata or guarantee that a VPN endpoint cannot be classified or blocked. DNS provider policies differ.
 
 ### NoToVPN domain and site exclusions
 
-NoToVPN is **off by default**. When enabled, explicitly configured domain zones and site rules are resolved and routed directly over the device's physical network rather than through Hysteria. The initial suggestions include `.ru`, `.kz`, `.eu`, and a Russian public-sector site list; suggestions do not activate the feature by themselves. The optional country-code zone preset adds a broad list only after the user selects it.
+NoToVPN is **off by default** and contains only an editable list of sites, not country-code zones. The initial suggestions are `vk.ru`, `mail.ru`, `yandex.ru`, `ozon.ru`, `wildberries.ru`, `market.yandex.ru`, `megamarket.ru`, and `aliexpress.ru`. Suggestions do not activate the feature by themselves. A leading dot includes the root domain and its subdomains.
 
-Rules support exact host names and zone/subdomain matching. The total rule limit is 400. NoToVPN is DNS-aware IP routing, **not** a strict per-domain firewall: shared CDN addresses may temporarily affect other domains, and applications using their own encrypted DNS or cached IPs may bypass hostname-based decisions. Directly routed excluded traffic does not use the Hysteria tunnel.
+Rules support exact host names and explicit subdomain matching. The total rule limit is 400 sites. NoToVPN is DNS-aware IP routing, **not** a strict per-domain firewall: shared CDN addresses may temporarily affect other domains, and applications using their own encrypted DNS or cached IPs may bypass hostname-based decisions. Directly routed excluded traffic does not use the Hysteria tunnel.
 
-### VPN Firewall and app exclusions
+### Applications outside VPN
 
-The Firewall screen lists launchable installed applications with locally cached launcher icons and lets the user select applications for blocking while CyberVPN is active. Android's per-app VPN include/exclude lists alone do not block the excluded app; real blocking requires Android **Always-on VPN** and **Block connections without VPN** (lockdown). Follow the in-app warning and enable these OS settings before relying on the firewall. If the tunnel stops while lockdown is active, Android may block non-VPN traffic by design. The policy code has not yet been validated against real traffic on an Android device; do not rely on it as verified until such a test passes.
+The **Приложения** screen lists launchable Android apps with their icons, search and a select-all action for the visible results. Enable an app's switch to exclude it from VPN. Save changes while disconnected; the next connection applies them. Longer hints are collapsed under **Подробнее**.
 
-A separate per-app **VPN exclusion** option sends selected applications over the ordinary device network instead of the VPN. That traffic exposes the normal network's public address to those applications and their services. It is not the same as firewall blocking.
+Excluded apps use the ordinary network and expose its public IP. This is not network blocking. Android **Block connections without VPN** prevents excluded apps from using direct traffic, so the app rejects that incompatible setup rather than claiming it works. Legacy firewall controls are no longer on the main screen; an explicit action can clear older saved blocking rules.
 
 ### Live connections
 
-The Connections screen displays newly observed TCP/UDP flows through the VPN's TUN interface, with destination IP/port, age, and an application label when Android can resolve the owning UID. It is a short-lived view (up to about 60 seconds), not a complete list of every socket or every packet on the device. Some flows have no attributable application. Blocking a flow's app requires the Android lockdown conditions above.
+The Connections screen displays newly observed TCP/UDP flows through the VPN's TUN interface, with destination IP/port, age, and an application label when Android can resolve the owning UID. It is a short-lived view (up to about 60 seconds), not a complete list of every socket or every packet on the device. Some flows have no attributable application. The older flow-block action, where available, remains dependent on Android lockdown and is separate from app exclusions.
 
 ## Privacy and limitations
 
@@ -102,3 +106,9 @@ The APK is written to `android/app/build/outputs/apk/release/app-release.apk`. A
 ## License
 
 CyberVPN is distributed under GPL-3.0. See [`LICENSE`](LICENSE) and [`THIRD_PARTY.md`](THIRD_PARTY.md) for license and third-party notices. The bundled Latin Modern Sans typeface has its own included GUST Font License in [`assets/fonts/GUST-FONT-LICENSE.txt`](assets/fonts/GUST-FONT-LICENSE.txt).
+
+## Current validation status
+
+Connection selection/provisioning, DNS provider migration, NoToVPN and source-level native DNS behavior have automated regression tests. Android emulator checks are run by the nonpublishing `Android emulator check` workflow; a green build alone is not a runtime VPN test. Do not label a new release operational until its emulator connection and actual tunnel traffic checks pass. The public backend URL is built into release metadata; upstream API credentials remain server-side.
+
+**Current release blocker (2026-12-05):** all three configured provisioning domains resolve but abort HTTPS with TLS alert 80 before any API request. The local proxy consequently returns JSON 502. Fix upstream TLS/SNI certificates and routing before expecting initial key creation or releasing this update. No HTTP downgrade or old-provider fallback is used. Native provisioning now uses a physical-network-bound HTTPS request so a broken TUN does not become the default route for key renewal; Lockdown compatibility still requires device verification.

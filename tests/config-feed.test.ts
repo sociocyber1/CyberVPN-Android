@@ -7,7 +7,7 @@ const asyncStorage = vi.hoisted(() => ({
 
 vi.mock("@react-native-async-storage/async-storage", () => ({ default: asyncStorage }));
 
-import { parseConfigs, refreshConfigs } from "../lib/config-feed";
+import { parseConfigs, refreshConfigs, readCachedConfigs } from "../lib/config-feed";
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -15,6 +15,17 @@ afterEach(() => {
 });
 
 describe("Hysteria2 README feed", () => {
+  it("accepts actual hysteria2 scheme and never exposes auth in profile IDs", () => {
+    const configs = parseConfigs("`hysteria2://private-credential@example.com:443#Germany`\nhy2://private-credential@example.com:443#Germany");
+    expect(configs).toHaveLength(1);
+    expect(configs[0].name).toBe("Germany");
+    expect(configs[0].id).toMatch(/^feed-[a-f0-9]+$/);
+    expect(configs[0].id).not.toContain("private-credential");
+  });
+  it("migrates URI-shaped legacy cache IDs to nonsecret IDs", async () => {
+    asyncStorage.getItem.mockResolvedValueOnce(JSON.stringify([{ id: "hy2://secret@example.com:443", name: "Cached", uri: "hysteria2://secret@example.com:443" }]));
+    expect((await readCachedConfigs())[0].id).toMatch(/^feed-[a-f0-9]+$/);
+  });
   it("extracts and deduplicates valid links from README lines", () => {
     const configs = parseConfigs([
       "# Public server list",

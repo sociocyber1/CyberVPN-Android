@@ -132,7 +132,7 @@ func TestServeDNSPackets_answersOnTunResolver(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		done <- h.serveDNSPackets(context.Background(), pc, dest.String())
+		done <- h.serveDNSPackets(context.Background(), pc, dest.String(), M.Socksaddr{}, dest)
 	}()
 
 	q := dnsQuery("example.com")
@@ -170,7 +170,7 @@ func TestServeDNSPackets_servfailOnError(t *testing.T) {
 	h := testHandler(t, stub)
 	pc := newFakePacketConn()
 	dest := M.SocksaddrFrom(netip.MustParseAddr("172.19.0.2"), 53)
-	go h.serveDNSPackets(context.Background(), pc, dest.String())
+	go h.serveDNSPackets(context.Background(), pc, dest.String(), M.Socksaddr{}, dest)
 	defer pc.Close()
 
 	pc.in <- fakePacket{dnsQuery("example.com"), dest}
@@ -241,7 +241,9 @@ func TestServeDNSStream_framedRoundTrip(t *testing.T) {
 	h := testHandler(t, &stubResolver{name: "stub", reply: echoAnswer([4]byte{5, 5, 5, 5})})
 	c, s := net.Pipe()
 	done := make(chan error, 1)
-	go func() { done <- h.serveDNSStream(context.Background(), s) }()
+	go func() {
+		done <- h.serveDNSStream(context.Background(), s, M.Socksaddr{}, M.ParseSocksaddr("172.19.0.2:53"))
+	}()
 
 	q := dnsQuery("example.com")
 	if err := writeDNSFrame(c, q); err != nil {
@@ -312,7 +314,7 @@ func TestServeDNSPackets_cachedAnswerSkipsSaturatedSlots(t *testing.T) {
 	pc := newFakePacketConn()
 	defer pc.Close()
 	dest := M.SocksaddrFrom(netip.MustParseAddr("172.19.0.2"), 53)
-	go h.serveDNSPackets(context.Background(), pc, dest.String())
+	go h.serveDNSPackets(context.Background(), pc, dest.String(), M.Socksaddr{}, dest)
 
 	pc.in <- fakePacket{dnsQuery("cached.example"), dest}
 	select {
@@ -358,7 +360,7 @@ func TestTunHandler_dohBodyIsTheQueryFromEitherIngress(t *testing.T) {
 
 	pc := newFakePacketConn()
 	defer pc.Close()
-	go h.serveDNSPackets(context.Background(), pc, dest.String())
+	go h.serveDNSPackets(context.Background(), pc, dest.String(), M.Socksaddr{}, dest)
 	udpQueries := [][]byte{withPadding(dnsQuery("udp.example"), 700), dnsQuery("small.udp.example")}
 	for i, query := range udpQueries {
 		binary.BigEndian.PutUint16(query[:2], uint16(0x4240+i))
@@ -378,7 +380,7 @@ func TestTunHandler_dohBodyIsTheQueryFromEitherIngress(t *testing.T) {
 
 	c, s := net.Pipe()
 	defer c.Close()
-	go h.serveDNSStream(context.Background(), s)
+	go h.serveDNSStream(context.Background(), s, M.Socksaddr{}, M.ParseSocksaddr("172.19.0.2:53"))
 	tcpQueries := [][]byte{withPadding(dnsQuery("tcp.example"), 700), dnsQuery("small.tcp.example")}
 	for i, query := range tcpQueries {
 		binary.BigEndian.PutUint16(query[:2], uint16(0x4340+i))
@@ -408,7 +410,7 @@ func TestServeDNSPackets_nonDNSPayloadNeverReachesTheUpstream(t *testing.T) {
 	pc := newFakePacketConn()
 	defer pc.Close()
 	dest := M.SocksaddrFrom(netip.MustParseAddr("203.0.113.53"), 53)
-	go h.serveDNSPackets(context.Background(), pc, dest.String())
+	go h.serveDNSPackets(context.Background(), pc, dest.String(), M.Socksaddr{}, dest)
 
 	for _, size := range []int{148, 1400} {
 		pc.in <- fakePacket{nonDNSPayload(size), dest}
@@ -445,7 +447,7 @@ func TestServeDNSStream_nonDNSFrameNeverReachesTheUpstream(t *testing.T) {
 	h := dohTunHandler(t, d)
 	c, s := net.Pipe()
 	defer c.Close()
-	go h.serveDNSStream(context.Background(), s)
+	go h.serveDNSStream(context.Background(), s, M.Socksaddr{}, M.ParseSocksaddr("172.19.0.2:53"))
 
 	if err := writeDNSFrame(c, nonDNSPayload(1400)); err != nil {
 		t.Fatal(err)
@@ -518,7 +520,7 @@ func TestServeDNSPackets_nonDNSPayloadLogsItsSizeOnly(t *testing.T) {
 	pc := newFakePacketConn()
 	defer pc.Close()
 	dest := M.SocksaddrFrom(netip.MustParseAddr("172.19.0.2"), 53)
-	go h.serveDNSPackets(context.Background(), pc, dest.String())
+	go h.serveDNSPackets(context.Background(), pc, dest.String(), M.Socksaddr{}, dest)
 
 	pc.in <- fakePacket{nonDNSPayload(1400), dest}
 	select {
@@ -583,7 +585,7 @@ func TestTunHandler_truncatedAnswerIsRetriedOverTCP(t *testing.T) {
 
 	pc := newFakePacketConn()
 	defer pc.Close()
-	go h.serveDNSPackets(context.Background(), pc, dest.String())
+	go h.serveDNSPackets(context.Background(), pc, dest.String(), M.Socksaddr{}, dest)
 	pc.in <- fakePacket{append([]byte(nil), query...), dest}
 	select {
 	case p := <-pc.out:
@@ -596,7 +598,7 @@ func TestTunHandler_truncatedAnswerIsRetriedOverTCP(t *testing.T) {
 
 	c, s := net.Pipe()
 	defer c.Close()
-	go h.serveDNSStream(context.Background(), s)
+	go h.serveDNSStream(context.Background(), s, M.Socksaddr{}, M.ParseSocksaddr("172.19.0.2:53"))
 	if err := writeDNSFrame(c, query); err != nil {
 		t.Fatal(err)
 	}

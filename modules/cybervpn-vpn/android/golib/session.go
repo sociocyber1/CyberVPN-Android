@@ -18,6 +18,7 @@ import (
 type Session struct {
 	closed         atomic.Bool
 	flowFilter     atomic.Pointer[flowFilterHolder]
+	dnsObserver    atomic.Pointer[dnsObserverHolder]
 	lifetime       context.Context
 	cancelLifetime context.CancelFunc
 	fastOpen       bool

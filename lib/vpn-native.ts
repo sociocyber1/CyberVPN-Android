@@ -2,9 +2,11 @@ import { Platform } from "react-native";
 import { DEFAULT_VPN_DNS_SETTINGS, type VpnDnsSettings } from "./dns-settings";
 
 export type VpnState = "disconnected" | "connecting" | "connected" | "reconnecting" | "disconnecting" | "error";
-export type VpnStatus = { state: VpnState; error?: string };
+export type VpnProfile = { profileId: string; profileOrigin: "provisioned" | "imported" | "feed"; sessionId: string };
+export type VpnStatus = { state: VpnState; error?: string; isRunning?: boolean; hasUnderlyingInternet?: boolean } & Partial<VpnProfile>;
 export type InstalledVpnApp = { packageName: string; label: string; iconUri?: string | null };
 export type TrafficStats = { txBytes: number; rxBytes: number };
+export type NativeProvisionResponse = { status: number; body: string; retryAfter?: string | null };
 export type FirewallSettings = {
   enabled: boolean;
   blockAll: boolean;
@@ -26,8 +28,9 @@ export type LiveVpnFlow = {
 };
 
 type NativeVpnModule = {
-  connect(configUri: string, bypassDomains: string[], dnsTransport: string, dnsServers: string[]): Promise<VpnStatus>;
-  replaceConnection(configUri: string, bypassDomains: string[], dnsTransport: string, dnsServers: string[]): Promise<VpnStatus>;
+  provisionClientRequest(backendBaseUrl: string, bodyJson: string): Promise<NativeProvisionResponse>;
+  connect(configUri: string, bypassDomains: string[], dnsTransport: string, dnsServers: string[], profileId: string, profileOrigin: string, sessionId: string): Promise<VpnStatus>;
+  replaceConnection(configUri: string, bypassDomains: string[], dnsTransport: string, dnsServers: string[], profileId: string, profileOrigin: string, sessionId: string): Promise<VpnStatus>;
   setBypassDomains(domains: string[]): Promise<VpnStatus>;
   disconnect(): Promise<VpnStatus>;
   getStatus(): VpnStatus;
@@ -48,14 +51,18 @@ async function getNativeModule(): Promise<NativeVpnModule> {
   return nativeModule;
 }
 
-export async function connectVpn(configUri: string, bypassDomains: string[] = [], dns: VpnDnsSettings = DEFAULT_VPN_DNS_SETTINGS): Promise<void> {
-  const module = await getNativeModule();
-  await module.connect(configUri, bypassDomains, dns.transport, dns.servers);
+export async function requestClientKeyNative(backendBaseUrl: string, bodyJson: string): Promise<NativeProvisionResponse> {
+  return (await getNativeModule()).provisionClientRequest(backendBaseUrl, bodyJson);
 }
 
-export async function replaceVpnConnection(configUri: string, bypassDomains: string[] = [], dns: VpnDnsSettings = DEFAULT_VPN_DNS_SETTINGS): Promise<void> {
+export async function connectVpn(configUri: string, bypassDomains: string[] = [], dns: VpnDnsSettings = DEFAULT_VPN_DNS_SETTINGS, profile: VpnProfile): Promise<void> {
   const module = await getNativeModule();
-  await module.replaceConnection(configUri, bypassDomains, dns.transport, dns.servers);
+  await module.connect(configUri, bypassDomains, dns.transport, dns.servers, profile.profileId, profile.profileOrigin, profile.sessionId);
+}
+
+export async function replaceVpnConnection(configUri: string, bypassDomains: string[] = [], dns: VpnDnsSettings = DEFAULT_VPN_DNS_SETTINGS, profile: VpnProfile): Promise<void> {
+  const module = await getNativeModule();
+  await module.replaceConnection(configUri, bypassDomains, dns.transport, dns.servers, profile.profileId, profile.profileOrigin, profile.sessionId);
 }
 
 export async function updateNoToVpnDomains(domains: string[]): Promise<void> {

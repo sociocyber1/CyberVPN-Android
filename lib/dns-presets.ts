@@ -1,44 +1,26 @@
-import type { VpnDnsTransport } from "./dns-settings";
-
 export type PublicDnsPreset = {
   id: string;
   name: string;
   detail: string;
-  servers: Partial<Record<VpnDnsTransport, string[]>>;
+  servers: string[];
 };
 
-// Public resolver endpoints documented by Cloudflare, Google Public DNS, and Quad9.
-// Sources: https://developers.cloudflare.com/1.1.1.1/ip-addresses/
-// https://developers.cloudflare.com/1.1.1.1/encryption/dns-over-tls/
-// https://developers.cloudflare.com/1.1.1.1/encryption/dns-over-https/
-// https://developers.google.com/speed/public-dns/docs/using
-// https://quad9.net/service/service-addresses-and-features/
+// Numeric resolver addresses are sent by the Go resolver inside the encrypted Hysteria tunnel.
+// Additional provider endpoints verified against official sources:
+// https://dns.sb/servers/
+// https://joindns4.eu/for-public (Unfiltered; court-ordered blocks still apply)
+// https://adguard-dns.io/kb/general/dns-providers/ (AdGuard DNS Default)
 export const PUBLIC_DNS_PRESETS: PublicDnsPreset[] = [
-  {
-    id: "cloudflare",
-    name: "Cloudflare 1.1.1.1",
-    detail: "Без фильтрации контента",
-    servers: {
-      udp: ["1.1.1.1", "1.0.0.1"], tcp: ["1.1.1.1", "1.0.0.1"],
-      tls: ["one.one.one.one"], https: ["https://cloudflare-dns.com/dns-query"],
-    },
-  },
-  {
-    id: "google",
-    name: "Google Public DNS",
-    detail: "Публичный рекурсивный DNS",
-    servers: {
-      udp: ["8.8.8.8", "8.8.4.4"], tcp: ["8.8.8.8", "8.8.4.4"],
-      tls: ["dns.google"], https: ["https://dns.google/dns-query"],
-    },
-  },
-  {
-    id: "quad9",
-    name: "Quad9 Secure",
-    detail: "Блокирует известные вредоносные домены",
-    servers: {
-      udp: ["9.9.9.9", "149.112.112.112"], tcp: ["9.9.9.9", "149.112.112.112"],
-      tls: ["dns.quad9.net"], https: ["https://dns.quad9.net/dns-query"],
-    },
-  },
+  { id: "google", name: "Google Public DNS", detail: "Публичный рекурсивный DNS", servers: ["8.8.8.8", "8.8.4.4"] },
+  { id: "cloudflare", name: "Cloudflare 1.1.1.1", detail: "Без фильтрации контента", servers: ["1.1.1.1", "1.0.0.1"] },
+  { id: "quad9", name: "Quad9 Secure", detail: "Блокирует известные вредоносные домены", servers: ["9.9.9.9", "149.112.112.112"] },
+  { id: "opendns", name: "OpenDNS Home", detail: "Рекурсивный DNS от Cisco", servers: ["208.67.222.222", "208.67.220.220"] },
+  { id: "dns-sb", name: "DNS.SB", detail: "DNSSEC, без журналирования запросов", servers: ["185.222.222.222", "45.11.45.11"] },
+  { id: "dns4eu-unfiltered", name: "DNS4EU Unfiltered", detail: "Без фильтрации контента; блокировки по решению суда сохраняются", servers: ["86.54.11.100", "86.54.11.200"] },
+  { id: "adguard", name: "AdGuard DNS", detail: "Блокирует рекламу, трекеры и фишинг", servers: ["94.140.14.14", "94.140.15.15"] },
 ];
+
+export function getPublicDnsPresetId(servers: string[]): string {
+  // A mixed provider/custom list must not be mistaken for a public preset and lose endpoints.
+  return PUBLIC_DNS_PRESETS.find((preset) => servers.length > 0 && servers.every((server) => preset.servers.includes(server)))?.id ?? "custom";
+}

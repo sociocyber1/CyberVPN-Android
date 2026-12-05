@@ -270,7 +270,7 @@ func (h *tunHandler) newConnection(ctx context.Context, conn net.Conn, source M.
 	}
 
 	if destination.Port == 53 && h.dns != nil {
-		return h.serveDNSStream(ctx, conn)
+		return h.serveDNSStream(ctx, conn, source, destination)
 	}
 	if h.isResolverAddr(destination) {
 		return fmt.Errorf("local resolver refuses %s", destination)
@@ -359,7 +359,7 @@ func (h *tunHandler) newPacketConnection(ctx context.Context, conn N.PacketConn,
 	// addressed to the on-TUN resolver: an app with a hard-coded resolver must
 	// not silently get plain DNS when the user picked an encrypted transport.
 	if destination.Port == 53 && h.dns != nil {
-		return h.serveDNSPackets(ctx, conn, dest)
+		return h.serveDNSPackets(ctx, conn, dest, source, destination)
 	}
 
 	if h.session.domainIPs.hasAnyOwner(destination.Addr, time.Now()) {
@@ -427,7 +427,7 @@ func (h *tunHandler) resolveDNS(ctx context.Context, upstream *dnsUpstream, quer
 	return resp, nil
 }
 
-func (h *tunHandler) serveDNSPackets(ctx context.Context, conn N.PacketConn, defaultDest string) error {
+func (h *tunHandler) serveDNSPackets(ctx context.Context, conn N.PacketConn, defaultDest string, source, destination M.Socksaddr) error {
 	for {
 		buffer := buf.NewPacket()
 		dest, err := conn.ReadPacket(buffer)
@@ -444,11 +444,21 @@ func (h *tunHandler) serveDNSPackets(ctx context.Context, conn N.PacketConn, def
 		if !isDNSPort(dnsAddr) {
 			dnsAddr = defaultDest
 		}
+		started := time.Now()
+		domain, validName := dnsQuestionName(query)
+		if validName && validDNSQuery(query) && !h.session.allowDNS(17, source, destination, domain) {
+			if refused := buildRefused(query); refused != nil {
+				_ = conn.WritePacket(buf.As(refused), srcAddrForDNS(dnsAddr))
+			}
+			h.recordDNS(query, source, destination, 17, started, "blocked")
+			continue
+		}
 		resolver, ruleID := h.selectDNSUpstream(query)
 		if resolver == nil {
 			if sf := buildServFail(query); sf != nil {
 				_ = conn.WritePacket(buf.As(sf), srcAddrForDNS(dnsAddr))
 			}
+			h.recordDNS(query, source, destination, 17, started, "error")
 			continue
 		}
 
@@ -460,6 +470,7 @@ func (h *tunHandler) serveDNSPackets(ctx context.Context, conn N.PacketConn, def
 			if werr := conn.WritePacket(buf.As(resp), src); werr != nil {
 				log(LogLevelDebug, srcDNS, "DNS write to local error: %s", werr)
 			}
+			h.recordDNS(query, source, destination, 17, started, "local")
 			continue
 		}
 
@@ -468,6 +479,7 @@ func (h *tunHandler) serveDNSPackets(ctx context.Context, conn N.PacketConn, def
 			if werr := conn.WritePacket(buf.As(resp), src); werr != nil {
 				log(LogLevelDebug, srcDNS, "DNS write to local error: %s", werr)
 			}
+			h.recordDNS(query, source, destination, 17, started, "cache")
 			continue
 		}
 		if _, _, ok := parseDNSQuery(query); !ok {
@@ -492,12 +504,14 @@ func (h *tunHandler) serveDNSPackets(ctx context.Context, conn N.PacketConn, def
 						log(LogLevelDebug, srcDNS, "DNS servfail write error: %s", werr)
 					}
 				}
+				h.recordDNS(query, source, destination, 17, started, "error")
 				return
 			}
 			log(LogLevelDebug, srcDNS, "DNS response: %d bytes from %s", len(resp), resolver.id())
 			if werr := conn.WritePacket(buf.As(resp), src); werr != nil {
 				log(LogLevelDebug, srcDNS, "DNS write to local error: %s", werr)
 			}
+			h.recordDNS(query, source, destination, 17, started, "resolved")
 		}})
 		if !accepted {
 			cancel()
@@ -506,11 +520,12 @@ func (h *tunHandler) serveDNSPackets(ctx context.Context, conn N.PacketConn, def
 					log(LogLevelDebug, srcDNS, "DNS queue overflow response error: %s", werr)
 				}
 			}
+			h.recordDNS(query, source, destination, 17, started, "error")
 		}
 	}
 }
 
-func (h *tunHandler) serveDNSStream(ctx context.Context, conn net.Conn) error {
+func (h *tunHandler) serveDNSStream(ctx context.Context, conn net.Conn, source, destination M.Socksaddr) error {
 	for {
 		_ = conn.SetReadDeadline(time.Now().Add(dnsStreamIdleTimeout))
 		query, err := readDNSFrame(conn)
@@ -518,18 +533,37 @@ func (h *tunHandler) serveDNSStream(ctx context.Context, conn net.Conn) error {
 			return nil
 		}
 		_ = conn.SetReadDeadline(time.Time{})
+		started := time.Now()
+
+		domain, validName := dnsQuestionName(query)
+		if validName && validDNSQuery(query) && !h.session.allowDNS(6, source, destination, domain) {
+			resp := buildRefused(query)
+			if resp == nil {
+				return errDNSQueryInvalid
+			}
+			h.recordDNS(query, source, destination, 6, started, "blocked")
+			_ = conn.SetWriteDeadline(time.Now().Add(dnsIOTimeout))
+			if err := writeDNSFrame(conn, resp); err != nil {
+				return err
+			}
+			continue
+		}
 
 		resolver, ruleID := h.selectDNSUpstream(query)
 		resp := h.answerLocally(query)
+		outcome := "local"
 		if resp == nil && resolver == nil {
 			resp = buildServFail(query)
+			outcome = "error"
 		}
 		if resp == nil {
 			if cached := h.cachedDNSResponse(resolver, query, ruleID); cached != nil {
 				resp = cached
+				outcome = "cache"
 			} else if _, _, ok := parseDNSQuery(query); !ok {
 				logDNSError(resolver.id(), query, errDNSQueryInvalid)
 				resp = buildServFail(query)
+				outcome = "error"
 			} else {
 				qctx, cancel := context.WithTimeout(ctx, dnsQueryTimeout)
 				type answer struct {
@@ -544,6 +578,7 @@ func (h *tunHandler) serveDNSStream(ctx context.Context, conn net.Conn) error {
 				if !accepted {
 					cancel()
 					resp = buildServFail(query)
+					outcome = "error"
 				} else {
 					select {
 					case resolved := <-result:
@@ -553,21 +588,34 @@ func (h *tunHandler) serveDNSStream(ctx context.Context, conn net.Conn) error {
 						cancel()
 						err = qctx.Err()
 					}
+					if err != nil {
+						logDNSError(resolver.id(), query, err)
+						resp = buildServFail(query)
+						outcome = "error"
+					} else {
+						outcome = "resolved"
+					}
 				}
-				if err != nil {
-					logDNSError(resolver.id(), query, err)
-					resp = buildServFail(query)
-				}
-			}
-			if resp == nil {
-				return errDNSQueryInvalid
 			}
 		}
+		if resp == nil {
+			return errDNSQueryInvalid
+		}
+		h.recordDNS(query, source, destination, 6, started, outcome)
 		_ = conn.SetWriteDeadline(time.Now().Add(dnsIOTimeout))
 		if err := writeDNSFrame(conn, resp); err != nil {
 			return err
 		}
 	}
+}
+
+func (h *tunHandler) recordDNS(query []byte, source, destination M.Socksaddr, protocol int32, started time.Time, outcome string) {
+	domain, ok := dnsQuestionName(query)
+	qtype, typeOK := dnsQuestionType(query)
+	if !ok || !typeOK {
+		return
+	}
+	h.session.recordDNSQuery(protocol, source, destination, domain, int32(qtype), time.Since(started).Milliseconds(), outcome)
 }
 
 func logDNSError(upstreamID string, query []byte, err error) {

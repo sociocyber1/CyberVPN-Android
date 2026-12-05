@@ -51,7 +51,7 @@ func TestServeDNSPackets_ipv6DisabledAnswersAAAAWithoutUpstream(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		done <- h.serveDNSPackets(context.Background(), pc, dest.String())
+		done <- h.serveDNSPackets(context.Background(), pc, dest.String(), M.Socksaddr{}, dest)
 	}()
 
 	q := aaaaQuery("example.com")
@@ -96,7 +96,9 @@ func TestServeDNSStream_ipv6DisabledAnswersAAAAWithoutUpstream(t *testing.T) {
 	h.ipv6Enabled = false
 	c, s := net.Pipe()
 	done := make(chan error, 1)
-	go func() { done <- h.serveDNSStream(context.Background(), s) }()
+	go func() {
+		done <- h.serveDNSStream(context.Background(), s, M.Socksaddr{}, M.ParseSocksaddr("172.19.0.2:53"))
+	}()
 
 	q := aaaaQuery("example.com")
 	if err := writeDNSFrame(c, q); err != nil {
@@ -127,7 +129,7 @@ func TestServeDNSPackets_ipv6EnabledForwardsAAAA(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		done <- h.serveDNSPackets(context.Background(), pc, dest.String())
+		done <- h.serveDNSPackets(context.Background(), pc, dest.String(), M.Socksaddr{}, dest)
 	}()
 
 	pc.in <- fakePacket{aaaaQuery("example.com"), dest}

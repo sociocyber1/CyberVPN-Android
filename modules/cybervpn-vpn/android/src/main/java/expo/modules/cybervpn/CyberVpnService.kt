@@ -21,6 +21,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 import ru.shapovalov.hysteria.ConnectionState
+import ru.shapovalov.hysteria.isActiveTunnel
 import ru.shapovalov.hysteria.HysteriaClientImpl
 import ru.shapovalov.hysteria.api.DisconnectReason
 import ru.shapovalov.hysteria.api.DirectDnsConfig
@@ -33,7 +34,18 @@ import ru.shapovalov.hysteria.api.TunConfig
 import ru.shapovalov.hysteria.parseHysteriaUri
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+
+internal data class VpnSessionIdentity(val profileId: String, val profileOrigin: String, val sessionId: String) {
+  init {
+    require(profileId.isNotBlank()) { "Не получен идентификатор профиля VPN" }
+    require(profileOrigin in setOf("provisioned", "imported", "feed")) { "Некорректный источник профиля VPN" }
+    require(runCatching { UUID.fromString(sessionId).toString().equals(sessionId, ignoreCase = true) }.getOrDefault(false)) {
+      "Некорректный идентификатор сеанса VPN"
+    }
+  }
+}
 
 internal fun shouldAllowFirewallFlow(
   uid: Int,
@@ -53,6 +65,8 @@ class CyberVpnService : VpnService() {
   private val hysteriaClient by lazy { HysteriaClientImpl() }
   private var connectionJob: Job? = null
   private var stateJob: Job? = null
+  @Volatile internal var currentSessionIdentity: VpnSessionIdentity? = null
+    private set
   private var directDnsBase = cloudflareDnsFallback()
   private var currentBypassDomains: List<String> = emptyList()
   private var currentDns = DnsUpstream.Default
@@ -91,14 +105,28 @@ class CyberVpnService : VpnService() {
           fail("Отключите Block connections without VPN в настройках Android перед остановкой CyberVPN")
           return START_STICKY
         }
-        getSharedPreferences(PREFERENCES, MODE_PRIVATE).edit().remove(KEY_CONFIG_URI).apply()
+        getSharedPreferences(PREFERENCES, MODE_PRIVATE).edit()
+          .remove(KEY_CONFIG_URI)
+          .remove(KEY_PROFILE_ID)
+          .remove(KEY_PROFILE_ORIGIN)
+          .remove(KEY_SESSION_ID)
+          .remove(KEY_ERROR)
+          .apply()
         stopTunnel()
         return START_NOT_STICKY
       }
       ACTION_CONNECT -> {
+        // start() finishes after establishing the tunnel, so a completed job is not proof of inactivity.
+        if (connectionJob?.isActive == true || hysteriaClient.state.value.isActiveTunnel) return START_STICKY
         val uri = intent.getStringExtra(EXTRA_CONFIG_URI)
         if (uri.isNullOrBlank()) {
           fail("Не получена конфигурация сервера")
+          stopSelf(startId)
+          return START_NOT_STICKY
+        }
+        val identity = try { identityFromIntent(intent) }
+        catch (error: IllegalArgumentException) {
+          fail(error.message ?: "Не получены данные профиля VPN")
           stopSelf(startId)
           return START_NOT_STICKY
         }
@@ -120,8 +148,8 @@ class CyberVpnService : VpnService() {
           return START_NOT_STICKY
         }
         startForeground(NOTIFICATION_ID, notification("Подключаемся к серверу…"))
-        getSharedPreferences(PREFERENCES, MODE_PRIVATE).edit().putString(KEY_CONFIG_URI, uri).apply()
-        if (connectionJob?.isActive != true) startTunnel(uri, domains, DnsUpstream(DnsTransport.values().first { it.wire == dns.first }, dns.second))
+        saveAcceptedConfiguration(uri, identity, domains, dns)
+        startTunnel(uri, domains, DnsUpstream(DnsTransport.values().first { it.wire == dns.first }, dns.second), identity)
         return START_STICKY
       }
       ACTION_RECONNECT -> {
@@ -131,6 +159,11 @@ class CyberVpnService : VpnService() {
           stopSelf(startId)
           return START_NOT_STICKY
         }
+        val identity = try { identityFromIntent(intent) }
+        catch (error: IllegalArgumentException) {
+          fail(error.message ?: "Не получены данные нового профиля VPN")
+          return START_NOT_STICKY
+        }
         val domains = try { NoToVpnDomains.normalize(intent.getStringArrayListExtra(EXTRA_BYPASS_DOMAINS).orEmpty()) }
         catch (error: Throwable) { fail(error.message ?: "Некорректный список исключений NoToVPN"); return START_NOT_STICKY }
         val dns = try {
@@ -138,20 +171,35 @@ class CyberVpnService : VpnService() {
         } catch (error: Throwable) { fail(error.message ?: "Некорректные настройки DNS"); return START_NOT_STICKY }
         val upstream = DnsUpstream(DnsTransport.values().first { it.wire == dns.first }, dns.second)
         startForeground(NOTIFICATION_ID, notification("Обновляем персональный ключ…"))
-        getSharedPreferences(PREFERENCES, MODE_PRIVATE).edit()
-          .putString(KEY_CONFIG_URI, uri)
-          .putString(KEY_BYPASS_DOMAINS, JSONArray(domains).toString())
-          .putString(KEY_DNS_TRANSPORT, dns.first)
-          .putString(KEY_DNS_SERVERS, JSONArray(dns.second).toString())
-          .apply()
-        replaceTunnel(uri, domains, upstream)
+        saveAcceptedConfiguration(uri, identity, domains, dns)
+        replaceTunnel(uri, domains, upstream, identity)
         return START_STICKY
       }
       else -> return restoreSavedConfiguration(startId)
     }
   }
 
-  private fun startTunnel(uri: String, bypassDomains: List<String>, dns: DnsUpstream) {
+  private fun identityFromIntent(intent: Intent) = VpnSessionIdentity(
+    intent.getStringExtra(EXTRA_PROFILE_ID).orEmpty(),
+    intent.getStringExtra(EXTRA_PROFILE_ORIGIN).orEmpty(),
+    intent.getStringExtra(EXTRA_SESSION_ID).orEmpty(),
+  )
+
+  private fun saveAcceptedConfiguration(uri: String, identity: VpnSessionIdentity, domains: List<String>, dns: Pair<String, List<String>>) {
+    // Keep URI and identity in one edit; ignored requests never reach this method.
+    getSharedPreferences(PREFERENCES, MODE_PRIVATE).edit()
+      .putString(KEY_CONFIG_URI, uri)
+      .putString(KEY_PROFILE_ID, identity.profileId)
+      .putString(KEY_PROFILE_ORIGIN, identity.profileOrigin)
+      .putString(KEY_SESSION_ID, identity.sessionId)
+      .putString(KEY_BYPASS_DOMAINS, JSONArray(domains).toString())
+      .putString(KEY_DNS_TRANSPORT, dns.first)
+      .putString(KEY_DNS_SERVERS, JSONArray(dns.second).toString())
+      .apply()
+  }
+
+  private fun startTunnel(uri: String, bypassDomains: List<String>, dns: DnsUpstream, identity: VpnSessionIdentity?) {
+    currentSessionIdentity = identity
     setState(STATE_CONNECTING)
     connectionJob = serviceScope.launch {
       try {
@@ -162,10 +210,6 @@ class CyberVpnService : VpnService() {
           "Firewall требует Always-on VPN и Block connections without VPN в настройках Android"
         }
         directDnsBase = discoverDirectDnsBase()
-        getSharedPreferences(PREFERENCES, MODE_PRIVATE).edit()
-          .putString(KEY_CONFIG_URI, uri)
-          .putString(KEY_BYPASS_DOMAINS, JSONArray(bypassDomains).toString())
-          .apply()
         val parsed = parseHysteriaUri(uri)
         hysteriaClient.validateConfig(parsed.config).getOrThrow()
         hysteriaClient.start(
@@ -194,15 +238,17 @@ class CyberVpnService : VpnService() {
     }
   }
 
-  private fun replaceTunnel(uri: String, bypassDomains: List<String>, dns: DnsUpstream) {
+  private fun replaceTunnel(uri: String, bypassDomains: List<String>, dns: DnsUpstream, identity: VpnSessionIdentity) {
     connectionJob?.cancel()
     setState(STATE_RECONNECTING)
     connectionJob = serviceScope.launch {
       try {
         hysteriaClient.shutdown(DisconnectReason.USER)
+        // Until the old tunnel is shut down, status must retain its actual identity.
+        currentSessionIdentity = identity
         runCatching { hysteriaClient.stop(DisconnectReason.USER) }
         connectionJob = null
-        startTunnel(uri, bypassDomains, dns)
+        startTunnel(uri, bypassDomains, dns, identity)
       } catch (error: CancellationException) {
         throw error
       } catch (error: Throwable) {
@@ -276,6 +322,7 @@ class CyberVpnService : VpnService() {
   }
 
   private fun restoreSavedConfiguration(startId: Int): Int {
+    if (connectionJob?.isActive == true || hysteriaClient.state.value.isActiveTunnel) return START_STICKY
     val preferences = getSharedPreferences(PREFERENCES, MODE_PRIVATE)
     val uri = preferences.getString(KEY_CONFIG_URI, null)
     if (uri.isNullOrBlank()) {
@@ -284,6 +331,14 @@ class CyberVpnService : VpnService() {
       return START_NOT_STICKY
     }
     try {
+      // Legacy saved configurations can reconnect without inventing a profile/session label.
+      val identity = runCatching {
+        VpnSessionIdentity(
+          preferences.getString(KEY_PROFILE_ID, null).orEmpty(),
+          preferences.getString(KEY_PROFILE_ORIGIN, null).orEmpty(),
+          preferences.getString(KEY_SESSION_ID, null).orEmpty(),
+        )
+      }.getOrNull()
       val savedDomains = NoToVpnDomains.normalize(readStringList(preferences.getString(KEY_BYPASS_DOMAINS, "[]")))
       val previousBuiltInDefaults = setOf(
         ".ru", ".kz", ".eu", "gosuslugi.ru", "government.ru", "nalog.gov.ru", "kremlin.ru",
@@ -291,15 +346,18 @@ class CyberVpnService : VpnService() {
       val domains = if (savedDomains.size == previousBuiltInDefaults.size && savedDomains.toSet() == previousBuiltInDefaults) {
         preferences.edit().putString(KEY_BYPASS_DOMAINS, "[]").apply()
         emptyList()
-      } else savedDomains
+      } else savedDomains.filter { domain ->
+        // Site-only UI removed country zones; don't revive them via system Always-on startup.
+        domain.removePrefix("*.").removePrefix(".").contains('.')
+      }.also { sites ->
+        if (sites != savedDomains) preferences.edit().putString(KEY_BYPASS_DOMAINS, JSONArray(sites).toString()).apply()
+      }
       val dns = VpnDnsSettings.normalize(
         preferences.getString(KEY_DNS_TRANSPORT, "udp") ?: "udp",
         readStringList(preferences.getString(KEY_DNS_SERVERS, "[]")),
       )
       startForeground(NOTIFICATION_ID, notification("Восстанавливаем Always-on VPN…"))
-      if (connectionJob?.isActive != true) {
-        startTunnel(uri, domains, DnsUpstream(DnsTransport.values().first { it.wire == dns.first }, dns.second))
-      }
+      startTunnel(uri, domains, DnsUpstream(DnsTransport.values().first { it.wire == dns.first }, dns.second), identity)
       return START_STICKY
     } catch (error: Throwable) {
       fail(error.message ?: "Не удалось восстановить сохранённую конфигурацию")
@@ -542,6 +600,7 @@ class CyberVpnService : VpnService() {
     hysteriaClient.shutdown(DisconnectReason.USER)
     isRunning = false
     if (runningInstance === this) runningInstance = null
+    currentSessionIdentity = null
     val preferences = getSharedPreferences(PREFERENCES, MODE_PRIVATE)
     if (preferences.getString(KEY_STATE, STATE_DISCONNECTED) in listOf(STATE_CONNECTING, STATE_CONNECTED, STATE_RECONNECTING, STATE_DISCONNECTING)) {
       preferences.edit().putString(KEY_STATE, STATE_DISCONNECTED).remove(KEY_ERROR).apply()
@@ -560,6 +619,7 @@ class CyberVpnService : VpnService() {
   }
 
   private fun setState(state: String) {
+    if (state == STATE_DISCONNECTED) currentSessionIdentity = null
     getSharedPreferences(PREFERENCES, MODE_PRIVATE).edit()
       .putString(KEY_STATE, state)
       .remove(KEY_ERROR)
@@ -619,6 +679,9 @@ class CyberVpnService : VpnService() {
     const val ACTION_RECONNECT = "expo.modules.cybervpn.RECONNECT"
     const val ACTION_DISCONNECT = "expo.modules.cybervpn.DISCONNECT"
     const val EXTRA_CONFIG_URI = "config_uri"
+    const val EXTRA_PROFILE_ID = "profile_id"
+    const val EXTRA_PROFILE_ORIGIN = "profile_origin"
+    const val EXTRA_SESSION_ID = "session_id"
     const val EXTRA_BYPASS_DOMAINS = "bypass_domains"
     const val EXTRA_DNS_TRANSPORT = "dns_transport"
     const val EXTRA_DNS_SERVERS = "dns_servers"
@@ -629,6 +692,9 @@ class CyberVpnService : VpnService() {
     const val KEY_DNS_TRANSPORT = "dns_transport"
     const val KEY_DNS_SERVERS = "dns_servers"
     const val KEY_CONFIG_URI = "config_uri"
+    const val KEY_PROFILE_ID = "profile_id"
+    const val KEY_PROFILE_ORIGIN = "profile_origin"
+    const val KEY_SESSION_ID = "session_id"
     const val KEY_FIREWALL_ENABLED = "firewall_enabled"
     const val KEY_BLOCK_ALL = "block_all_apps"
     const val KEY_BLOCKED_PACKAGES = "blocked_packages"
