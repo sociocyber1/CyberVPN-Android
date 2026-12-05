@@ -59,3 +59,5 @@
 - Upstream active API live check: create200/2.21s и recreate200/2.57s, валидный Hysteria2 URI и ключ изменился. TLS проходит; прежний TLS-блокер относится только к неразвёрнутым будущим доменам.
 
 - Local proxy после primary исправления: create200/2.11s, recreate200/1.09s; issuer primary + domain api.sociocyber.site, ключ изменился. Будущие серверы отключены по default config; их включение только allowlisted server-side CYBERVPN_PROVISIONING_SERVERS.
+
+- [x] Восстановить deploy contract: Dockerfile + unauthenticated /api/health; сохранить production build input и runtime injection API key. Hosted публикация и публичный create/recreate пока ожидают завершения.

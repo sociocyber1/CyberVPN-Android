@@ -57,3 +57,7 @@ DoH/DoT/DoQ приложения, DNS cache в Android и запросы вне 
 ## Уточнение активного API 2026-12-05
 
 Пользователь подтвердил, что s1/s2/s3 ещё не развёрнуты; текущий активный issuer только HTTPS api.sociocyber.site (primary). Это уточнение заменяет прежний runtime allowlist: будущие серверы не опрашивать до их явного включения. Сохранить independent-database fallback для будущей конфигурации.
+
+## Восстановление публикации backend
+
+Добавить production Dockerfile с pnpm9.12, frozen lockfile и pnpm build; runtime node dist/index.js, PORT3000, health /api/health. Platform deploy domain указывает Dockerfile и healthPath, не меняет Metro Preview или APK build.
