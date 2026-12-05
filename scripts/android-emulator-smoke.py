@@ -40,6 +40,14 @@ SAFE_LABELS = (
     "Персональный ключ получен и добавлен в список серверов.", NOTICE,
     "Создаём замену персонального ключа…",
 )
+PROVISION_ERRORS = {
+    "network_error": ("Не удалось связаться с сервером выдачи ключей.",),
+    "request_timeout": ("Сервер выдачи ключей не ответил за 35 секунд.",),
+    "http_error": ("Не удалось получить ключ клиента (HTTP ",),
+    "server_unavailable": ("Сервер выдачи ключей не настроен.",),
+    "recent_request": ("Запрос ключа уже выполняется или был отправлен недавно.", "Повторный запрос доступен через "),
+    "invalid_response": ("Сервер вернул некорректный ключ Hysteria2.", "Сервер вернул неизвестный источник ключа."),
+}
 # Includes encoded/escaped URL separators and auth fields; never export a URI.
 SENSITIVE = re.compile(
     r"(?:[a-z][a-z0-9+.-]*\s*:\s*(?:[/\\]\s*){2}\S+"
@@ -246,8 +254,8 @@ class SmokeFailure(RuntimeError):
 def parse_hierarchy(raw):
     if len(raw) > 1_000_000:
         raise SmokeFailure("Accessibility snapshot exceeded its safety limit.")
-    status = re.search(rb"(?m)^INSTRUMENTATION_CODE:\s*(-?\d+)\s*$", raw)
-    if status and status.group(1) != b"-1":
+    statuses = re.findall(rb"(?m)^INSTRUMENTATION_CODE:\s*(-?\d+)\s*$", raw)
+    if statuses and statuses[-1] != b"-1":
         raise SmokeFailure("Accessibility instrumentation reported a failed result.")
     start = raw.find(b"<?xml")
     end = raw.find(b"</hierarchy>", max(0, start))
@@ -359,6 +367,8 @@ class Smoke:
         self.device_ready = False
         self.observed_language = None
         self.hierarchy_failures = 0
+        self.instrumentation_codes = []
+        self.ui_observations = {}
 
     def event(self, message):
         # Only static messages and script-authored checkpoint names are accepted.
@@ -389,10 +399,30 @@ class Smoke:
             # This separate package does not stop the foreground traffic probe.
             raw = self.adb("shell", "am", "instrument", "-w", "-r",
                            HIERARCHY_PACKAGE + "/.HierarchyInstrumentation", timeout=12)
-            return parse_hierarchy(raw)
+            codes = re.findall(rb"(?m)^INSTRUMENTATION_CODE:\s*(-?\d+)\s*$", raw)
+            for code in codes:
+                self.instrumentation_codes.append(int(code))
+            self.instrumentation_codes = self.instrumentation_codes[-20:]
+            root = parse_hierarchy(raw)
+            self.ui_observations = self.observe(root)
+            return root
         except SmokeFailure:
             self.hierarchy_failures += 1
             raise
+
+    @staticmethod
+    def observe(root):
+        errors = [kind for kind, markers in PROVISION_ERRORS.items()
+                  if any(has(root, marker, True) for marker in markers)]
+        return {
+            "vpn_package_visible": any(node.get("package") == PACKAGE for node in root.iter("node")),
+            "recreate_button_visible": has(root, RECREATE, True),
+            "recreate_progress_visible": has(root, "Создаём замену персонального ключа…", True),
+            "recreate_success_visible": has(root, NOTICE, True) and has(root, "доступен в списке серверов.", True),
+            "vpn_control_visible": has(root, CONNECT) or has(root, DISCONNECT),
+            "provision_error_kinds": errors,
+            "visible_node_count": sum(1 for node in root.iter("node") if node.get("visible-to-user", "true") != "false"),
+        }
 
     def dismiss_permission(self, root):
         # Never blindly click a generic OK: verify a system VPN consent dialog.
@@ -661,7 +691,8 @@ class Smoke:
         self.phase = "recreate"
         self.tap_label(RECREATE, contains=True, seek=True)
         # Move the notice below the buttons into view on compact API 29 devices.
-        self.scroll(self.tree(), down=True)
+        root = self.wait(lambda _root: True, "a usable UI snapshot after recreate", seconds=20)
+        self.scroll(root, down=True)
         self.wait(lambda root: has(root, NOTICE, True) and has(root, "доступен в списке серверов.", True),
                   "successful recreate notice while disconnected", seconds=75)
         self.screenshot("05-key-recreated")
@@ -687,6 +718,7 @@ class Smoke:
         try:
             root = self.tree()
             observation = {label: has(root, label, True) for label in SAFE_LABELS}
+            observation.update(self.ui_observations)
             (self.output / "ui-observations.json").write_text(
                 json.dumps(observation, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             self.screenshot("99-final-state")
@@ -809,6 +841,8 @@ def main():
             'vpn_consent_count': smoke.consent_count,
             'observed_interface_language': smoke.observed_language,
             'hierarchy_snapshot_failures': smoke.hierarchy_failures,
+            'instrumentation_result_codes': smoke.instrumentation_codes,
+            'ui_observations': smoke.ui_observations,
             'apk_source_sha': os.environ.get('CYBERVPN_APK_SOURCE_SHA'),
             'harness_source_sha': os.environ.get('GITHUB_SHA'),
             'screenshots': smoke.screenshots, 'events': smoke.events,
