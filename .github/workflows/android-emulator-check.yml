@@ -4,9 +4,21 @@ name: Android emulator check (nonpublishing)
 # This workflow never creates a release or uploads assets to a GitHub Release.
 on:
   workflow_dispatch:
+    inputs:
+      reuse_build_run_id:
+        description: "Optional completed run with a successful signed emulator APK build; retries only emulator checks"
+        required: false
+        default: ""
+        type: string
+      reuse_build_run_attempt:
+        description: "Artifact's build run attempt (only used when reusing a build)"
+        required: false
+        default: "1"
+        type: string
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: android-emulator-check-${{ github.ref }}
@@ -20,6 +32,7 @@ env:
 jobs:
   build-apk:
     name: Build signed emulator-only APK
+    if: ${{ inputs.reuse_build_run_id == '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
@@ -183,7 +196,8 @@ jobs:
   emulator-smoke:
     name: UI + native VPN smoke / API ${{ matrix.api-level }}
     needs: build-apk
-    runs-on: ubuntu-latest
+    if: ${{ always() && (needs.build-apk.result == 'success' || (needs.build-apk.result == 'skipped' && inputs.reuse_build_run_id != '')) }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     strategy:
       fail-fast: false
@@ -191,14 +205,55 @@ jobs:
       matrix:
         api-level: [29, 35]
     steps:
+      - name: Resolve and verify the APK's exact source revision
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_RUN_ID: ${{ inputs.reuse_build_run_id }}
+          BUILD_RUN_ATTEMPT: ${{ inputs.reuse_build_run_attempt }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, os, re, subprocess
+          run_id = os.environ.get('BUILD_RUN_ID', '')
+          sha = os.environ['GITHUB_SHA']
+          if run_id:
+              attempt = os.environ['BUILD_RUN_ATTEMPT']
+              if not re.fullmatch(r'[1-9][0-9]*', run_id) or not re.fullmatch(r'[1-9][0-9]*', attempt):
+                  raise SystemExit('Build run/attempt must be positive numeric IDs.')
+              repo = os.environ['GITHUB_REPOSITORY']
+              def api(path):
+                  return json.loads(subprocess.check_output(['gh', 'api', 'repos/' + repo + path]))
+              run = api('/actions/runs/' + run_id)
+              if run.get('status') != 'completed' or run.get('head_repository', {}).get('full_name') != repo or run.get('path') != '.github/workflows/android-emulator-check.yml':
+                  raise SystemExit('Reuse requires a completed build from this repository and emulator workflow.')
+              jobs = api('/actions/runs/' + run_id + '/jobs?per_page=100')['jobs']
+              if not any(job.get('name') == 'Build signed emulator-only APK' and job.get('conclusion') == 'success' for job in jobs):
+                  raise SystemExit('The selected run has no successful signed emulator APK build.')
+              name = 'CyberVPN-emulator-only-' + run_id + '-' + attempt
+              artifacts = api('/actions/runs/' + run_id + '/artifacts?per_page=100')['artifacts']
+              if not any(item.get('name') == name and not item.get('expired') for item in artifacts):
+                  raise SystemExit('The verified build artifact is missing or expired.')
+              sha = run['head_sha']
+          if not re.fullmatch(r'[0-9a-f]{40}', sha):
+              raise SystemExit('Invalid source revision.')
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              output.write('sha=' + sha + '\n')
+          print('Verified emulator source revision: ' + sha)
+          PY
+
       - name: Check out the same source
         uses: actions/checkout@v5
+        with:
+          ref: ${{ steps.source.outputs.sha }}
 
       - name: Download internal emulator APK
         uses: actions/download-artifact@v4
         with:
-          name: CyberVPN-emulator-only-${{ github.run_id }}-${{ github.run_attempt }}
+          name: CyberVPN-emulator-only-${{ inputs.reuse_build_run_id || github.run_id }}-${{ inputs.reuse_build_run_id && inputs.reuse_build_run_attempt || github.run_attempt }}
           path: emulator-build
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.reuse_build_run_id || github.run_id }}
 
       - name: Verify internal APK checksum
         working-directory: emulator-build
@@ -213,13 +268,41 @@ jobs:
         run: |
           set -euo pipefail
           test "$(uname -m)" = x86_64
+          if [[ ! -c /dev/kvm ]]; then
+            sudo modprobe kvm
+            if grep -q GenuineIntel /proc/cpuinfo; then
+              sudo modprobe kvm_intel
+            elif grep -q AuthenticAMD /proc/cpuinfo; then
+              sudo modprobe kvm_amd
+            fi
+          fi
+          if [[ ! -c /dev/kvm ]]; then
+            echo 'This runner has no real KVM device; no emulator test was performed.' >&2
+            exit 1
+          fi
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
+          sudo udevadm settle --timeout=30
+          # Only alter this ephemeral CI runner's existing real KVM device.
+          sudo chmod 0666 /dev/kvm
+          ls -l /dev/kvm
           if [[ ! -c /dev/kvm || ! -r /dev/kvm || ! -w /dev/kvm ]]; then
             echo 'KVM is unavailable; refusing to substitute an unaccelerated emulator.' >&2
             exit 1
           fi
+          timeout 10s python3 - <<'PY'
+          import fcntl, os
+          kvm = os.open('/dev/kvm', os.O_RDWR | os.O_CLOEXEC)
+          try:
+              if fcntl.ioctl(kvm, 0xAE00, 0) != 12:
+                  raise SystemExit('Unexpected KVM API version.')
+              vm = fcntl.ioctl(kvm, 0xAE01, 0)
+              os.close(vm)
+          finally:
+              os.close(kvm)
+          print('KVM device permissions, API and VM creation verified.')
+          PY
 
       - name: Verify create, VPN-bound HTTPS through TUN, recreate, reconnect
         timeout-minutes: 18

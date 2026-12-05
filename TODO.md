@@ -69,3 +69,5 @@
 - F-Droid metadata и docs/f-droid.md подготовлены; выявлены конкретные GMS/MLKit/Firebase зависимости, unsigned build не проверен. Заявки/каталога/новой release публикации нет.
 
 - Исправлены две интеграционные регрессии локализации: язык не меняет identity recovery callback/one-shot low-speed monitor; bilingual smoke правильно различает CONNECTED/DISCONNECTED/RECONNECTING. Добавлены 2 recovery regression tests и English status helper coverage; общие 362 passed/1 skipped.
+
+- CI run47495176777 / source3e1f763: signed native emulator APK + Go x86_64 AAR + signature/ABI/checksum checks PASS (14m27s). API29/35 failed BEFORE emulator at KVM gate on Ubuntu26.04; runtime VPN/create/recreate/TUN evidence absent. Pipeline pinned emulator to24.04, settles/chmods real KVM and verifies ioctl VM creation; optional verified prior artifact/source reuse avoids full rebuild for emulator-only retry. Release gate remains CLOSED.
