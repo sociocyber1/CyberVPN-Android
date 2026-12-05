@@ -21,6 +21,8 @@ import QRCode from "react-native-qrcode-svg";
 import { getClientUserId, normalizeClientKey, provisionClient, readStoredClientRecord, storeClientKey } from "@/lib/client-provisioning";
 
 import { availableServers, CLIENT_SERVER_ID, resolveSelectedServer } from "@/lib/server-selection";
+import { useI18n, translateMessage } from "@/lib/i18n";
+import { interpolateMessage } from "@/lib/i18n/core";
 
 import { readServerCountry } from "@/lib/server-location";
 import { canRecoverPersonalSession, sessionIsCurrent, shouldRecoverFailedSession } from "@/lib/vpn-session";
@@ -28,6 +30,7 @@ import { canRecoverPersonalSession, sessionIsCurrent, shouldRecoverFailedSession
 const COLORS = { bg: "#F4F8FC", ink: "#101D2D", muted: "#708095", blue: "#2386F4", pale: "#E7F2FF", line: "#E3EAF2", white: "#FFFFFF", green: "#198754" };
 
 export default function HomeScreen() {
+  const { t, language } = useI18n();
   const [brandFontLoaded] = useFonts({ LatinModernSans: require("../../assets/fonts/lmsans10-regular.otf") });
   const refreshRotation = useMemo(() => new Animated.Value(0), []);
   const [servers, setServers] = useState<ServerConfig[]>([]);
@@ -175,6 +178,12 @@ export default function HomeScreen() {
     return () => { active = false; };
   }, []);
   const serverChoices = useMemo(() => availableServers(servers, clientKey, clientKeyOrigin), [servers, clientKey, clientKeyOrigin]);
+  const serverCount = serverChoices.length;
+  const serverCountSource = language === "en"
+    ? (serverCount === 1 ? "{count} сервер" : "{count} серверов")
+    : serverCount % 10 === 1 && serverCount % 100 !== 11 ? "{count} сервер"
+      : serverCount % 10 >= 2 && serverCount % 10 <= 4 && (serverCount % 100 < 12 || serverCount % 100 > 14) ? "{count} сервера" : "{count} серверов";
+  const serverCountLabel = t(serverCountSource, { count: serverCount });
   const currentServer = useMemo(() => resolveSelectedServer(serverChoices, nativeStatus.isRunning ? activeServerId ?? selected : selected), [serverChoices, selected, activeServerId, nativeStatus.isRunning]);
 
   useEffect(() => {
@@ -221,7 +230,9 @@ export default function HomeScreen() {
         }
       }
       if (!nativeStatusRef.current.isRunning && revision === sessionRevision.current) setSelected(CLIENT_SERVER_ID);
-      setClientNotice(`Персональный ключ обновлён${client.serverId ? ` (${client.serverId})` : ""}${shouldReconnect ? "; переподключаемся." : " и доступен в списке серверов."}`);
+      // Store canonical copy; translate only when rendering. Locale changes must
+      // not reset/re-arm recovery effects or their one-shot low-speed monitor.
+      setClientNotice(interpolateMessage(shouldReconnect ? "Персональный ключ обновлён{server}; переподключаемся." : "Персональный ключ обновлён{server} и доступен в списке серверов.", { server: client.serverId ? ` (${client.serverId})` : "" }));
     } catch (error) {
       setClientNotice(error instanceof Error ? error.message : "Не удалось обновить ключ и переподключиться.");
     } finally {
@@ -274,7 +285,7 @@ export default function HomeScreen() {
       const client = await provisionClient(action);
       if (revision !== keyImportRevision.current) return;
       setClientUserId(client.userId); setClientKey(client.key); setClientKeyOrigin("provisioned"); setClientIssuer(client.serverDomain ?? client.serverId); setSelected(CLIENT_SERVER_ID);
-      setClientNotice(`Ключ получен (${client.serverId}).`);
+      setClientNotice(t("Ключ получен ({server}).", { server: client.serverId }));
     } catch (error) { setClientNotice(error instanceof Error ? error.message : "Не удалось получить ключ."); }
     finally { setClientBusy(false); }
   };
@@ -348,7 +359,7 @@ export default function HomeScreen() {
     const parsedSites = parseNoToVpnSites(noToVpnSiteInput);
     if (!parsedSites.ok) { setNoToVpnError(parsedSites.error); setNoToVpnNotice(null); return; }
     if (parsedSites.domains.length > MAX_NO_TO_VPN_RULES) {
-      setNoToVpnError(`Можно сохранить не более ${MAX_NO_TO_VPN_RULES} сайтов NoToVPN.`);
+      setNoToVpnError(t("Можно сохранить не более {count} сайтов NoToVPN.", { count: MAX_NO_TO_VPN_RULES }));
       setNoToVpnNotice(null);
       return;
     }
@@ -375,7 +386,7 @@ export default function HomeScreen() {
     sessionRevision.current++; allowNativeRestore.current = false; expectedSession.current = undefined;
     setAttemptAccepted(false); setVpnState("disconnecting");
     try { await disconnectVpn(); setVpnError(null); setActiveServerId(undefined); }
-    catch (error) { Alert.alert("Не удалось отключить VPN", error instanceof Error ? error.message : "Повторите попытку."); }
+    catch (error) { Alert.alert(t("Не удалось отключить VPN"), translateMessage(error instanceof Error ? error.message : "Повторите попытку.", language)); }
   };
 
   const handleVpnToggle = async () => {
@@ -423,7 +434,7 @@ export default function HomeScreen() {
       const message = error instanceof Error ? error.message : "Проверьте конфигурацию и повторите попытку.";
       setVpnState("error");
       setVpnError(message);
-      Alert.alert("Не удалось подключиться", message);
+      Alert.alert(t("Не удалось подключиться"), translateMessage(message, language));
     }
   };
 
@@ -446,7 +457,7 @@ export default function HomeScreen() {
       setTimeout(() => setCopied(false), 1800);
     } catch {
       setCopied(false);
-      setSupportNotice(`Не удалось скопировать. Номер карты: ${BANK_CARD_NUMBER}`);
+      setSupportNotice(t("Не удалось скопировать. Номер карты: {number}", { number: BANK_CARD_NUMBER }));
     }
   };
   const openSupportLink = async (destination: "email" | "telegram" | "bank" | "cybercord", failure: string) => {
@@ -461,12 +472,12 @@ export default function HomeScreen() {
   const openProject = async () => {
     setProjectNotice(null);
     try { await openSupportDestination("project", (url) => Linking.openURL(url)); }
-    catch { setProjectNotice(`Не удалось открыть ссылку. Откройте вручную: ${PROJECT_YOUTUBE_URL}`); }
+    catch { setProjectNotice(t("Не удалось открыть ссылку. Откройте вручную: {url}", { url: PROJECT_YOUTUBE_URL })); }
   };
   const openOrganizationVideo = async () => {
     setProjectNotice(null);
     try { await Linking.openURL(SOCIOCYBERNEERING_VIDEO_URL); }
-    catch { setProjectNotice(`Не удалось открыть ссылку. Откройте вручную: ${SOCIOCYBERNEERING_VIDEO_URL}`); }
+    catch { setProjectNotice(t("Не удалось открыть ссылку. Откройте вручную: {url}", { url: SOCIOCYBERNEERING_VIDEO_URL })); }
   };
   return (
     <ScreenContainer containerClassName="bg-[#F4F8FC]">
@@ -476,9 +487,9 @@ export default function HomeScreen() {
           <View style={{ flex: 1, minWidth: 0 }}>
             <Text style={styles.brand}>CyberVPN</Text>
             <Text numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.78} style={{ color: "#34445A", fontFamily: brandFontLoaded ? "LatinModernSans" : undefined, fontSize: 9, letterSpacing: 1.5, lineHeight: 13, marginTop: 1 }}>SocioCyberneering Inc.</Text>
-            <Text numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.72} style={styles.caption}>ПРОСТО. БЫСТРО. БЕЗ ЛИШНЕГО.</Text>
+            <Text numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.72} style={styles.caption}>{t("ПРОСТО. БЫСТРО. БЕЗ ЛИШНЕГО.")}</Text>
           </View>
-          <Pressable onPress={() => void updateFeed()} style={styles.refreshButton} accessibilityRole="button" accessibilityLabel={refreshing ? "Обновление серверов" : "Обновить серверы"} accessibilityState={{ busy: refreshing }}>
+          <Pressable onPress={() => void updateFeed()} style={styles.refreshButton} accessibilityRole="button" accessibilityLabel={refreshing ? t("Обновление серверов") : t("Обновить серверы")} accessibilityState={{ busy: refreshing }}>
             <Animated.View style={{ transform: [{ rotate: refreshRotation.interpolate({ inputRange: [0, 1], outputRange: ["0deg", "360deg"] }) }] }}>
               <Svg width={23} height={23} viewBox="0 0 24 24"><Path d="M17.65 6.35A7.95 7.95 0 0 0 12 4a8 8 0 1 0 7.93 9h-2.02A6 6 0 1 1 12 6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35Z" fill={COLORS.blue} /></Svg>
             </Animated.View>
@@ -486,67 +497,67 @@ export default function HomeScreen() {
         </View>
 
         <View style={styles.hero}>
-          <View style={styles.statusRow}><View style={[styles.statusDot, { backgroundColor: statusColor }]} /><Text style={[styles.statusText, { color: statusColor }]}>{statusLabels[vpnState]}</Text></View>
-          <VpnPlanet onPress={() => void handleVpnToggle()} connected={vpnState === "connected"} label={active ? "Отключить VPN" : "Подключить VPN"} />
-          <Text style={styles.heroTitle}>{vpnState === "connected" ? "Защищённое соединение" : vpnState === "error" ? "Подключение не удалось" : "Подключиться к VPN"}</Text>
-          <Text style={styles.heroSub}>{vpnError ?? (vpnState === "connected" ? "Туннель Hysteria2 активен" : vpnState === "disconnecting" ? "Закрываем туннель…" : active ? "Ожидаем ответа сервера…" : "Нажмите, чтобы начать защищённое соединение")}</Text>
-          {vpnState === "error" ? <Pressable onPress={() => void stopVpn()} style={styles.actionSecondary}><Text style={styles.actionSecondaryText}>Сбросить ошибку и отключить VPN</Text></Pressable> : null}
+          <View style={styles.statusRow}><View style={[styles.statusDot, { backgroundColor: statusColor }]} /><Text style={[styles.statusText, { color: statusColor }]}>{t(statusLabels[vpnState])}</Text></View>
+          <VpnPlanet onPress={() => void handleVpnToggle()} connected={vpnState === "connected"} label={active ? t("Отключить VPN") : t("Подключить VPN")} />
+          <Text style={styles.heroTitle}>{vpnState === "connected" ? t("Защищённое соединение") : vpnState === "error" ? t("Подключение не удалось") : t("Подключиться к VPN")}</Text>
+          <Text style={styles.heroSub}>{vpnError !== null ? translateMessage(vpnError, language) : (vpnState === "connected" ? t("Туннель Hysteria2 активен") : vpnState === "disconnecting" ? t("Закрываем туннель…") : active ? t("Ожидаем ответа сервера…") : t("Нажмите, чтобы начать защищённое соединение"))}</Text>
+          {vpnState === "error" ? <Pressable onPress={() => void stopVpn()} style={styles.actionSecondary}><Text style={styles.actionSecondaryText}>{t("Сбросить ошибку и отключить VPN")}</Text></Pressable> : null}
         </View>
 
-        <View style={styles.sectionHead}><Text style={styles.sectionTitle}>Сервер</Text><Pressable onPress={() => void updateFeed()}><Text style={styles.blueText}>{refreshing ? "Проверяем…" : "Обновить"}</Text></Pressable></View>
+        <View style={styles.sectionHead}><Text style={styles.sectionTitle}>{t("Сервер")}</Text><Pressable onPress={() => void updateFeed()}><Text style={styles.blueText}>{refreshing ? t("Проверяем…") : t("Обновить")}</Text></Pressable></View>
         <Pressable style={styles.serverCard} onPress={() => {
-          if (active) { Alert.alert("Сначала отключите VPN", "Чтобы сменить сервер, сначала остановите текущее соединение."); return; }
+          if (active) { Alert.alert(t("Сначала отключите VPN"), t("Чтобы сменить сервер, сначала остановите текущее соединение.")); return; }
           if (serverChoices.length > 0) setConfigPickerVisible(true);
-        }} accessibilityRole="button" accessibilityLabel="Выбрать конфигурацию сервера">
+        }} accessibilityRole="button" accessibilityLabel={t("Выбрать конфигурацию сервера")}>
           <View style={styles.flag}><MaterialCommunityIcons name="server-network-outline" size={21} color={COLORS.blue} /></View>
-          <View style={{ flex: 1 }}><Text style={styles.serverName}>{currentServer?.name ?? (refreshing ? "Загружаем список…" : "Нет доступных серверов")}</Text><Text style={styles.serverDetail}>{currentServer ? `#${String(serverChoices.findIndex((server) => server.id === currentServer.id) + 1).padStart(2, "0")} · ` : ""}{serverChoices.length} {serverChoices.length === 1 ? "сервер" : "серверов"} · {serverCountry ?? "локация неизвестна"} · Hysteria2</Text></View>
+          <View style={{ flex: 1 }}><Text style={styles.serverName}>{currentServer ? t(currentServer.name) : (refreshing ? t("Загружаем список…") : t("Нет доступных серверов"))}</Text><Text style={styles.serverDetail}>{currentServer ? `#${String(serverChoices.findIndex((server) => server.id === currentServer.id) + 1).padStart(2, "0")} · ` : ""}{serverCountLabel} · {serverCountry ?? t("локация неизвестна")} · Hysteria2</Text></View>
           {refreshing ? <ActivityIndicator color={COLORS.blue} /> : <MaterialCommunityIcons name="chevron-right" size={23} color={COLORS.muted} />}
         </Pressable>
         <View style={[styles.supportCard, { marginTop: 10, padding: 13 }]}>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}><MaterialCommunityIcons name="key-chain-variant" size={19} color={COLORS.blue} /><Text style={[styles.sectionTitle, { flex: 1, fontSize: 14 }]}>Персональный ключ Hysteria2 / AnyTLS</Text>{clientBusy ? <ActivityIndicator color={COLORS.blue} size="small" /> : null}</View>
-          <Text style={styles.footnote}>Hysteria2 поддерживается. AnyTLS требует отдельного ядра и пока недоступен.</Text>
-          <Text style={styles.serverDetail}>{clientKey ? `USER_ID: ${clientUserId ?? "…"} · ключ сохранён` : "Получите ключ через API или вставьте свой; публичный список не обязателен."}</Text>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}><MaterialCommunityIcons name="key-chain-variant" size={19} color={COLORS.blue} /><Text style={[styles.sectionTitle, { flex: 1, fontSize: 14 }]}>{t("Персональный ключ Hysteria2 / AnyTLS")}</Text>{clientBusy ? <ActivityIndicator color={COLORS.blue} size="small" /> : null}</View>
+          <Text style={styles.footnote}>{t("Hysteria2 поддерживается. AnyTLS требует отдельного ядра и пока недоступен.")}</Text>
+          <Text style={styles.serverDetail}>{clientKey ? t("USER_ID: {id} · ключ сохранён", { id: clientUserId ?? "…" }) : t("Получите ключ через API или вставьте свой; публичный список не обязателен.")}</Text>
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 7, marginTop: 9 }}>
-            <Pressable onPress={() => void requestProvision(clientKey ? "recreate" : "create")} disabled={clientBusy} style={{ paddingVertical: 7, paddingHorizontal: 10, backgroundColor: COLORS.pale, borderRadius: 9 }}><Text style={{ color: COLORS.blue, fontWeight: "700", fontSize: 11 }}>{clientKey ? "Пересоздать ключ" : "Получить ключ"}</Text></Pressable>
-            <Pressable onPress={() => void pasteClientKey()} style={{ paddingVertical: 7, paddingHorizontal: 10, backgroundColor: COLORS.pale, borderRadius: 9 }}><Text style={{ color: COLORS.blue, fontWeight: "700", fontSize: 11 }}>Вставить</Text></Pressable>
-            <Pressable onPress={() => void openQrScanner()} style={{ paddingVertical: 7, paddingHorizontal: 10, backgroundColor: COLORS.pale, borderRadius: 9 }}><Text style={{ color: COLORS.blue, fontWeight: "700", fontSize: 11 }}>Сканировать QR</Text></Pressable>
-            {clientKey ? <Pressable onPress={() => setQrVisible(true)} style={{ paddingVertical: 7, paddingHorizontal: 10, backgroundColor: COLORS.pale, borderRadius: 9 }}><Text style={{ color: COLORS.blue, fontWeight: "700", fontSize: 11 }}>Показать QR</Text></Pressable> : null}
+            <Pressable onPress={() => void requestProvision(clientKey ? "recreate" : "create")} disabled={clientBusy} style={{ paddingVertical: 7, paddingHorizontal: 10, backgroundColor: COLORS.pale, borderRadius: 9 }}><Text style={{ color: COLORS.blue, fontWeight: "700", fontSize: 11 }}>{clientKey ? t("Пересоздать ключ") : t("Получить ключ")}</Text></Pressable>
+            <Pressable onPress={() => void pasteClientKey()} style={{ paddingVertical: 7, paddingHorizontal: 10, backgroundColor: COLORS.pale, borderRadius: 9 }}><Text style={{ color: COLORS.blue, fontWeight: "700", fontSize: 11 }}>{t("Вставить")}</Text></Pressable>
+            <Pressable onPress={() => void openQrScanner()} style={{ paddingVertical: 7, paddingHorizontal: 10, backgroundColor: COLORS.pale, borderRadius: 9 }}><Text style={{ color: COLORS.blue, fontWeight: "700", fontSize: 11 }}>{t("Сканировать QR")}</Text></Pressable>
+            {clientKey ? <Pressable onPress={() => setQrVisible(true)} style={{ paddingVertical: 7, paddingHorizontal: 10, backgroundColor: COLORS.pale, borderRadius: 9 }}><Text style={{ color: COLORS.blue, fontWeight: "700", fontSize: 11 }}>{t("Показать QR")}</Text></Pressable> : null}
           </View>
-          {clientIssuer ? <Text style={styles.serverDetail}>Сервер выдачи: {clientIssuer}. Пересоздание запрашивается у него.</Text> : null}
-          {clientNotice ? <Text style={[styles.footnote, { marginTop: 6 }]}>{clientNotice}</Text> : null}
+          {clientIssuer ? <Text style={styles.serverDetail}>{t("Сервер выдачи: {server}. Пересоздание запрашивается у него.", { server: clientIssuer })}</Text> : null}
+          {clientNotice ? <Text style={[styles.footnote, { marginTop: 6 }]}>{translateMessage(clientNotice, language)}</Text> : null}
         </View>
-        <Text style={styles.feedNote}>{feedError ? "Публичный список недоступен. Персональный и свой ключ работают независимо от него." : updatedAt ? `Список проверен ${updatedAt.toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" })}` : "Источник: sociocyber1/txt · README.md"}</Text>
+        <Text style={styles.feedNote}>{feedError ? t("Публичный список недоступен. Персональный и свой ключ работают независимо от него.") : updatedAt ? t("Список проверен {time}", { time: updatedAt.toLocaleTimeString(language === "ru" ? "ru-RU" : "en-US", { hour: "2-digit", minute: "2-digit" }) }) : t("Источник: sociocyber1/txt · README.md")}</Text>
 
         <Pressable onPress={() => { setSupportNotice(null); setSupportVisible(true); }} style={styles.supportCard} accessibilityRole="button">
-          <View style={styles.supportIntro}><MaterialCommunityIcons name="heart-outline" size={27} color={COLORS.blue} /><View style={{ flex: 1 }}><Text style={styles.supportTitle}>Поддержать автора</Text><Text style={styles.supportSub}>Показать реквизиты</Text></View><MaterialCommunityIcons name="chevron-right" size={23} color={COLORS.muted} /></View>
+          <View style={styles.supportIntro}><MaterialCommunityIcons name="heart-outline" size={27} color={COLORS.blue} /><View style={{ flex: 1 }}><Text style={styles.supportTitle}>{t("Поддержать автора")}</Text><Text style={styles.supportSub}>{t("Показать реквизиты")}</Text></View><MaterialCommunityIcons name="chevron-right" size={23} color={COLORS.muted} /></View>
         </Pressable>
         <View style={[styles.supportCard, { marginTop: 12 }]}>
-          <Text style={styles.sectionTitle}>О проекте</Text>
+          <Text style={styles.sectionTitle}>{t("О проекте")}</Text>
           <Text style={[styles.supportTitle, { marginTop: 8 }]}>{ORGANIZATION_NAME}</Text>
           <Pressable onPress={() => void openProject()} style={[styles.actionSecondary, { marginTop: 12, marginBottom: 0 }]} accessibilityRole="link">
-            <Text style={styles.actionSecondaryText}>Материалы о проекте на YouTube</Text>
+            <Text style={styles.actionSecondaryText}>{t("Материалы о проекте на YouTube")}</Text>
           </Pressable>
           <Pressable onPress={() => void openOrganizationVideo()} style={styles.actionSecondary} accessibilityRole="link">
-            <Text style={styles.actionSecondaryText}>SocioCyberneering Inc. · видео с 22:42</Text>
+            <Text style={styles.actionSecondaryText}>{t("SocioCyberneering Inc. · видео с 22:42")}</Text>
           </Pressable>
-          {projectNotice ? <Text style={[styles.footnote, { color: "#D9485F" }]}>{projectNotice}</Text> : null}
+          {projectNotice ? <Text style={[styles.footnote, { color: "#D9485F" }]}>{translateMessage(projectNotice, language)}</Text> : null}
         </View>
         <View style={[styles.supportCard, { marginTop: 12 }]}>
-          <Text style={styles.sectionTitle}>DNS через VPN</Text>
-          <Text style={[noToVpnStyles.description, { marginTop: 5 }]}>Обычные DNS-запросы идут через Hysteria-туннель к Go-ядру; прямого DNS fallback здесь нет.</Text>
-          <Text style={[noToVpnStyles.description, { marginTop: 10 }]}>DNS-запросы отправляются Go-ядром внутри Hysteria-туннеля к выбранному провайдеру. Сам факт VPN-соединения при этом не скрывается.</Text>
+          <Text style={styles.sectionTitle}>{t("DNS через VPN")}</Text>
+          <Text style={[noToVpnStyles.description, { marginTop: 5 }]}>{t("Обычные DNS-запросы идут через Hysteria-туннель к Go-ядру; прямого DNS fallback здесь нет.")}</Text>
+          <Text style={[noToVpnStyles.description, { marginTop: 10 }]}>{t("DNS-запросы отправляются Go-ядром внутри Hysteria-туннеля к выбранному провайдеру. Сам факт VPN-соединения при этом не скрывается.")}</Text>
           <Pressable onPress={() => setDnsPickerVisible(true)} disabled={!vpnDnsLoaded || vpnDnsBusy || active} style={[noToVpnStyles.saveButton, { marginTop: 10 }]} accessibilityRole="button">
-            <Text style={noToVpnStyles.saveText}>{PUBLIC_DNS_PRESETS.find((preset) => preset.id === getVpnDnsProviderId(vpnDns))?.name ?? (getVpnDnsProviderId(vpnDns) === "custom" ? `Свой DNS · ${vpnDns.servers.join(", ")}` : "Выбрать DNS-сервер")} · Изменить</Text>
+            <Text style={noToVpnStyles.saveText}>{t("{provider} · Изменить", { provider: PUBLIC_DNS_PRESETS.find((preset) => preset.id === getVpnDnsProviderId(vpnDns))?.name ?? (getVpnDnsProviderId(vpnDns) === "custom" ? t("Свой DNS · {servers}", { servers: vpnDns.servers.join(", ") }) : t("Выбрать DNS-сервер")) })}</Text>
           </Pressable>
           {vpnDnsBusy ? <ActivityIndicator color={COLORS.blue} style={{ marginTop: 8 }} /> : null}
-          {vpnDnsError ? <Text style={noToVpnStyles.error}>{vpnDnsError}</Text> : null}
-          {vpnDnsNotice ? <Text style={noToVpnStyles.notice}>{vpnDnsNotice}</Text> : null}
+          {vpnDnsError ? <Text style={noToVpnStyles.error}>{translateMessage(vpnDnsError, language)}</Text> : null}
+          {vpnDnsNotice ? <Text style={noToVpnStyles.notice}>{translateMessage(vpnDnsNotice, language)}</Text> : null}
         </View>
         <View style={[styles.supportCard, { marginTop: 12 }]}>
           <View style={noToVpnStyles.header}>
             <View style={{ flex: 1 }}>
               <Text style={styles.sectionTitle}>NoToVPN</Text>
-              <Text style={noToVpnStyles.description}>Напрямую идут IP из DNS-ответов выбранных доменов; общий CDN-IP может временно затронуть другие домены.</Text>
+              <Text style={noToVpnStyles.description}>{t("Напрямую идут IP из DNS-ответов выбранных доменов; общий CDN-IP может временно затронуть другие домены.")}</Text>
             </View>
             <Switch
               value={noToVpnSettings.enabled}
@@ -554,11 +565,11 @@ export default function HomeScreen() {
               disabled={!noToVpnLoaded || noToVpnBusy || vpnState !== "disconnected"}
               trackColor={{ false: "#D4DDE8", true: "#91C6FF" }}
               thumbColor={noToVpnSettings.enabled ? COLORS.blue : "#FFFFFF"}
-              accessibilityLabel="Включить или выключить NoToVPN"
+              accessibilityLabel={t("Включить или выключить NoToVPN")}
             />
           </View>
-          <Text style={[noToVpnStyles.description, { marginTop: 10 }]}>Список сайтов подготовлен как стартовый пример. NoToVPN выключен, пока вы сами его не включите.</Text>
-          <Text style={[noToVpnStyles.description, { marginTop: 12 }]}>Сайты (без https:// и пути; домен с точкой в начале включает поддомены)</Text>
+          <Text style={[noToVpnStyles.description, { marginTop: 10 }]}>{t("Список сайтов подготовлен как стартовый пример. NoToVPN выключен, пока вы сами его не включите.")}</Text>
+          <Text style={[noToVpnStyles.description, { marginTop: 12 }]}>{t("Сайты (без https:// и пути; домен с точкой в начале включает поддомены)")}</Text>
           <TextInput
             value={noToVpnSiteInput}
             onChangeText={(value) => { setNoToVpnSiteInput(value); setNoToVpnError(null); setNoToVpnNotice(null); }}
@@ -569,7 +580,7 @@ export default function HomeScreen() {
             autoCapitalize="none"
             autoCorrect={false}
             style={noToVpnStyles.input}
-            accessibilityLabel="Сайты для обхода VPN; домены с точкой в начале включают поддомены"
+            accessibilityLabel={t("Сайты для обхода VPN; домены с точкой в начале включают поддомены")}
           />
           <Pressable
             onPress={() => void applyNoToVpnSettings(noToVpnSettings.enabled)}
@@ -577,42 +588,40 @@ export default function HomeScreen() {
             style={({ pressed }) => [noToVpnStyles.saveButton, pressed && { opacity: 0.8 }, (!noToVpnLoaded || noToVpnBusy) && { opacity: 0.5 }]}
             accessibilityRole="button"
           >
-            {noToVpnBusy ? <ActivityIndicator color={COLORS.blue} /> : <Text style={noToVpnStyles.saveText}>Сохранить исключения</Text>}
+            {noToVpnBusy ? <ActivityIndicator color={COLORS.blue} /> : <Text style={noToVpnStyles.saveText}>{t("Сохранить исключения")}</Text>}
           </Pressable>
           <Text style={noToVpnStyles.helper}>
-            DNS-запросы обычного VPN-трафика идут внутри Hysteria-туннеля. Для NoToVPN исключений домен разрешается напрямую через DNS физической сети; этот DNS-запрос не проходит через VPN.
-          </Text>
+            {t("DNS-запросы обычного VPN-трафика идут внутри Hysteria-туннеля. Для NoToVPN исключений домен разрешается напрямую через DNS физической сети; этот DNS-запрос не проходит через VPN.")}</Text>
           <Text style={noToVpnStyles.warning}>
-            Исключение сопоставляет домен через DNS и направляет напрямую только IP, полученные для него. Маршрут выбирается по IP из DNS-ответа: общий CDN-IP может временно обходить VPN и для других доменов до истечения TTL. Приложения с собственным DoH могут не раскрыть домен. Это не строгий доменный firewall.
-          </Text>
-          {noToVpnError ? <Text style={noToVpnStyles.error}>{noToVpnError}</Text> : null}
-          {noToVpnNotice ? <Text style={noToVpnStyles.notice}>{noToVpnNotice}</Text> : null}
+            {t("Исключение сопоставляет домен через DNS и направляет напрямую только IP, полученные для него. Маршрут выбирается по IP из DNS-ответа: общий CDN-IP может временно обходить VPN и для других доменов до истечения TTL. Приложения с собственным DoH могут не раскрыть домен. Это не строгий доменный firewall.")}</Text>
+          {noToVpnError ? <Text style={noToVpnStyles.error}>{translateMessage(noToVpnError, language)}</Text> : null}
+          {noToVpnNotice ? <Text style={noToVpnStyles.notice}>{translateMessage(noToVpnNotice, language)}</Text> : null}
         </View>
-        <Text style={styles.footnote}>Конфигурации обновляются из открытого репозитория. Для создания VPN Android запросит системное разрешение.</Text>
+        <Text style={styles.footnote}>{t("Конфигурации обновляются из открытого репозитория. Для создания VPN Android запросит системное разрешение.")}</Text>
       </ScrollView>
 
       <Modal visible={dnsPickerVisible} transparent animationType="slide" statusBarTranslucent onRequestClose={() => setDnsPickerVisible(false)}>
         <View style={styles.pickerScrim}>
-          <Pressable style={StyleSheet.absoluteFill} onPress={() => setDnsPickerVisible(false)} accessibilityLabel="Закрыть список DNS" />
+          <Pressable style={StyleSheet.absoluteFill} onPress={() => setDnsPickerVisible(false)} accessibilityLabel={t("Закрыть список DNS")} />
           <View style={styles.pickerSheet}>
             <View style={styles.handle} />
             <View style={styles.pickerHeader}>
-              <View style={{ flex: 1 }}><Text style={styles.sheetTitle}>Бесплатные публичные DNS</Text><Text style={styles.pickerCount}>Выберите один публичный DNS-сервер</Text></View>
-              <Pressable onPress={() => setDnsPickerVisible(false)} style={styles.pickerClose} accessibilityRole="button" accessibilityLabel="Закрыть"><MaterialCommunityIcons name="close" size={20} color={COLORS.muted} /></Pressable>
+              <View style={{ flex: 1 }}><Text style={styles.sheetTitle}>{t("Бесплатные публичные DNS")}</Text><Text style={styles.pickerCount}>{t("Выберите один публичный DNS-сервер")}</Text></View>
+              <Pressable onPress={() => setDnsPickerVisible(false)} style={styles.pickerClose} accessibilityRole="button" accessibilityLabel={t("Закрыть")}><MaterialCommunityIcons name="close" size={20} color={COLORS.muted} /></Pressable>
             </View>
             <ScrollView style={styles.pickerList} contentContainerStyle={{ paddingBottom: 8 }} showsVerticalScrollIndicator keyboardShouldPersistTaps="handled">
               {PUBLIC_DNS_PRESETS.map((preset) => <Pressable key={preset.id} onPress={() => addDnsPreset(preset.id)} style={({ pressed }) => [styles.dnsPresetRow, pressed && { opacity: 0.82 }]} accessibilityRole="button">
-                <View style={{ flex: 1 }}><Text style={styles.serverName}>{preset.name}{getVpnDnsProviderId(vpnDns) === preset.id ? " · выбран" : ""}</Text><Text style={styles.serverDetail}>{preset.detail}</Text><Text style={styles.dnsPresetServers}>{preset.servers.join(" · ")}</Text></View>
+                <View style={{ flex: 1 }}><Text style={styles.serverName}>{preset.name}{getVpnDnsProviderId(vpnDns) === preset.id ? t(" · выбран") : ""}</Text><Text style={styles.serverDetail}>{t(preset.detail)}</Text><Text style={styles.dnsPresetServers}>{preset.servers.join(" · ")}</Text></View>
                 <MaterialCommunityIcons name={getVpnDnsProviderId(vpnDns) === preset.id ? "check-circle" : "chevron-right"} size={22} color={COLORS.blue} />
               </Pressable>)}
               <View style={{ marginTop: 16 }}>
-                <Text style={styles.serverName}>Свой DNS-сервер</Text>
-                <Text style={styles.pickerCount}>Один или два IP-адреса IPv4/IPv6 через запятую. Например: 1.1.1.1, 8.8.8.8</Text>
-                <TextInput value={customDnsInput} onChangeText={(text) => { setCustomDnsInput(text); setVpnDnsError(null); }} autoCapitalize="none" autoCorrect={false} placeholder="IP-адрес DNS" style={noToVpnStyles.input} accessibilityLabel="Свой DNS-сервер: IP-адрес" />
-                <Pressable disabled={vpnDnsBusy || active} onPress={() => void applyCustomDns()} style={noToVpnStyles.saveButton}><Text style={noToVpnStyles.saveText}>Сохранить свой DNS</Text></Pressable>
-                {vpnDnsError ? <Text style={noToVpnStyles.error}>{vpnDnsError}</Text> : null}
+                <Text style={styles.serverName}>{t("Свой DNS-сервер")}</Text>
+                <Text style={styles.pickerCount}>{t("Один или два IP-адреса IPv4/IPv6 через запятую. Например: 1.1.1.1, 8.8.8.8")}</Text>
+                <TextInput value={customDnsInput} onChangeText={(text) => { setCustomDnsInput(text); setVpnDnsError(null); }} autoCapitalize="none" autoCorrect={false} placeholder={t("IP-адрес DNS")} style={noToVpnStyles.input} accessibilityLabel={t("Свой DNS-сервер: IP-адрес")} />
+                <Pressable disabled={vpnDnsBusy || active} onPress={() => void applyCustomDns()} style={noToVpnStyles.saveButton}><Text style={noToVpnStyles.saveText}>{t("Сохранить свой DNS")}</Text></Pressable>
+                {vpnDnsError ? <Text style={noToVpnStyles.error}>{translateMessage(vpnDnsError, language)}</Text> : null}
               </View>
-              <Text style={styles.pickerCount}>DNS-содержимое проходит внутри VPN-туннеля до Go-ядра, затем запрос отправляется выбранному провайдеру.</Text>
+              <Text style={styles.pickerCount}>{t("DNS-содержимое проходит внутри VPN-туннеля до Go-ядра, затем запрос отправляется выбранному провайдеру.")}</Text>
             </ScrollView>
           </View>
         </View>
@@ -620,19 +629,19 @@ export default function HomeScreen() {
 
       <Modal visible={configPickerVisible} transparent animationType="slide" statusBarTranslucent onRequestClose={() => setConfigPickerVisible(false)}>
         <View style={styles.pickerScrim}>
-          <Pressable style={StyleSheet.absoluteFill} onPress={() => setConfigPickerVisible(false)} accessibilityLabel="Закрыть список конфигураций" />
+          <Pressable style={StyleSheet.absoluteFill} onPress={() => setConfigPickerVisible(false)} accessibilityLabel={t("Закрыть список конфигураций")} />
           <View style={styles.pickerSheet}>
             <View style={styles.handle} />
             <View style={styles.pickerHeader}>
-              <View style={{ flex: 1 }}><Text style={styles.sheetTitle}>Выбор конфигурации</Text><Text style={styles.pickerCount}>{serverChoices.length} серверов · выберите один</Text></View>
-              <Pressable onPress={() => setConfigPickerVisible(false)} style={styles.pickerClose} accessibilityRole="button" accessibilityLabel="Закрыть"><MaterialCommunityIcons name="close" size={20} color={COLORS.muted} /></Pressable>
+              <View style={{ flex: 1 }}><Text style={styles.sheetTitle}>{t("Выбор конфигурации")}</Text><Text style={styles.pickerCount}>{t("{servers} · выберите один", { servers: serverCountLabel })}</Text></View>
+              <Pressable onPress={() => setConfigPickerVisible(false)} style={styles.pickerClose} accessibilityRole="button" accessibilityLabel={t("Закрыть")}><MaterialCommunityIcons name="close" size={20} color={COLORS.muted} /></Pressable>
             </View>
             <ScrollView style={styles.pickerList} contentContainerStyle={{ paddingBottom: 8 }} showsVerticalScrollIndicator keyboardShouldPersistTaps="handled">
               {serverChoices.map((server, index) => {
                 const isSelected = server.id === selected;
                 return <Pressable key={server.id} onPress={() => { setSelected(server.id); setConfigPickerVisible(false); }} style={({ pressed }) => [styles.pickerRow, isSelected && styles.pickerRowSelected, pressed && { opacity: 0.82 }]} accessibilityRole="button" accessibilityState={{ selected: isSelected }}>
                   <View style={[styles.pickerIndex, isSelected && styles.pickerIndexSelected]}><Text style={[styles.pickerIndexText, isSelected && { color: COLORS.green }]}>{String(index + 1).padStart(2, "0")}</Text></View>
-                  <View style={{ flex: 1 }}><Text style={styles.serverName} numberOfLines={1}>{server.name}</Text><Text style={styles.serverDetail} numberOfLines={1}>Hysteria2 · конфигурация #{String(index + 1).padStart(2, "0")}</Text></View>
+                  <View style={{ flex: 1 }}><Text style={styles.serverName} numberOfLines={1}>{t(server.name)}</Text><Text style={styles.serverDetail} numberOfLines={1}>{t("Hysteria2 · конфигурация #{number}", { number: String(index + 1).padStart(2, "0") })}</Text></View>
                   <MaterialCommunityIcons name={isSelected ? "check-circle" : "chevron-right"} size={21} color={isSelected ? COLORS.green : COLORS.muted} />
                 </Pressable>;
               })}
@@ -642,27 +651,27 @@ export default function HomeScreen() {
       </Modal>
 
       <Modal visible={qrVisible} transparent animationType="fade" onRequestClose={() => setQrVisible(false)}>
-        <View style={styles.pickerScrim}><Pressable style={StyleSheet.absoluteFill} onPress={() => setQrVisible(false)} /><View style={{ backgroundColor: COLORS.white, borderRadius: 20, padding: 24, alignItems: "center", gap: 14, marginHorizontal: 20 }}><Text style={styles.sheetTitle}>QR-ключ Hysteria2</Text><Text style={styles.serverDetail}>Код создан локально на устройстве.</Text>{clientKey ? <QRCode value={clientKey} size={220} backgroundColor="white" color="#101D2D" /> : null}<Pressable onPress={() => setQrVisible(false)} style={styles.actionSecondary}><Text style={styles.actionSecondaryText}>Закрыть</Text></Pressable></View></View>
+        <View style={styles.pickerScrim}><Pressable style={StyleSheet.absoluteFill} onPress={() => setQrVisible(false)} /><View style={{ backgroundColor: COLORS.white, borderRadius: 20, padding: 24, alignItems: "center", gap: 14, marginHorizontal: 20 }}><Text style={styles.sheetTitle}>{t("QR-ключ Hysteria2")}</Text><Text style={styles.serverDetail}>{t("Код создан локально на устройстве.")}</Text>{clientKey ? <QRCode value={clientKey} size={220} backgroundColor="white" color="#101D2D" /> : null}<Pressable onPress={() => setQrVisible(false)} style={styles.actionSecondary}><Text style={styles.actionSecondaryText}>{t("Закрыть")}</Text></Pressable></View></View>
       </Modal>
       <Modal visible={scanVisible} animationType="slide" onRequestClose={() => setScanVisible(false)}>
-        <View style={{ flex: 1, backgroundColor: "#0B1018" }}><CameraView style={{ flex: 1 }} facing="back" barcodeScannerSettings={{ barcodeTypes: ["qr"] }} onBarcodeScanned={({ data }) => void acceptScannedKey(data)} /><Pressable onPress={() => setScanVisible(false)} style={{ padding: 18, alignItems: "center" }}><Text style={{ color: "white", fontWeight: "700" }}>Закрыть сканер</Text></Pressable></View>
+        <View style={{ flex: 1, backgroundColor: "#0B1018" }}><CameraView style={{ flex: 1 }} facing="back" barcodeScannerSettings={{ barcodeTypes: ["qr"] }} onBarcodeScanned={({ data }) => void acceptScannedKey(data)} /><Pressable onPress={() => setScanVisible(false)} style={{ padding: 18, alignItems: "center" }}><Text style={{ color: "white", fontWeight: "700" }}>{t("Закрыть сканер")}</Text></Pressable></View>
       </Modal>
       <Modal visible={supportVisible} transparent animationType="fade" onRequestClose={() => setSupportVisible(false)}>
         <Pressable style={styles.scrim} onPress={() => setSupportVisible(false)}>
           <Pressable style={styles.sheet} onPress={(event) => event.stopPropagation()}>
-            <View style={styles.handle} /><Text style={styles.sheetTitle}>Поддержать автора</Text>
-            <Text style={styles.supportCopy}>Если вы считаете эту работу полезной — можно помочь деньгами. Коротко, без драматургии: автор делает всё сам, из своего кармана и бесплатно, а подписки, инструменты, сервера и время на них расходуются вполне материально.</Text>
-            <Text style={[styles.bankName, { marginTop: 14 }]}>Сбер</Text><Text style={styles.sheetCard}>{BANK_CARD_NUMBER}</Text>
-            <Pressable style={styles.actionPrimary} onPress={() => void copyCard()}><Text style={styles.actionPrimaryText}>{copied ? "Номер скопирован" : "Скопировать номер карты"}</Text></Pressable>
-            {supportNotice ? <Text style={[styles.footnote, { color: "#D9485F", marginBottom: 8 }]}>{supportNotice}</Text> : null}
-            <Pressable style={styles.actionSecondary} onPress={() => void openSupportLink("bank", "Не удалось открыть Сбер. Скопируйте номер карты и откройте приложение банка вручную.")}><Text style={styles.actionSecondaryText}>Открыть приложение Сбер</Text></Pressable>
-            <Text style={styles.sbpHint}>Ссылка открывает Сбербанк Онлайн, но не конкретный экран СБП. Для перевода выберите СБП вручную; автоматический перевод не выполняется.</Text>
-            <Text style={[styles.bankName, { marginTop: 14, marginBottom: 7 }]}>Другие проекты</Text>
-            <Pressable style={styles.actionSecondary} onPress={() => void openSupportLink("cybercord", `Не удалось открыть ссылку. Откройте вручную: ${CYBERCORD_REPOSITORY_URL}`)} accessibilityRole="link"><Text style={styles.actionSecondaryText}>CyberCord · GitHub</Text></Pressable>
-            <Text style={[styles.bankName, { marginTop: 14, marginBottom: 7 }]}>Связаться с автором</Text>
-            <Pressable style={styles.actionSecondary} onPress={() => void openSupportLink("email", "Не удалось открыть почту. Напишите автору: sociocyber1@gmail.com")} accessibilityRole="link"><Text style={styles.actionSecondaryText}>sociocyber1@gmail.com</Text></Pressable>
-            <Pressable style={styles.actionSecondary} onPress={() => void openSupportLink("telegram", "Не удалось открыть Telegram. Найдите автора: @sc_sinus (https://t.me/sc_sinus)")} accessibilityRole="link"><Text style={styles.actionSecondaryText}>Telegram · @sc_sinus</Text></Pressable>
-            <Pressable onPress={() => setSupportVisible(false)} style={styles.cancel}><Text style={styles.cancelText}>Закрыть</Text></Pressable>
+            <View style={styles.handle} /><Text style={styles.sheetTitle}>{t("Поддержать автора")}</Text>
+            <Text style={styles.supportCopy}>{t("Если вы считаете эту работу полезной — можно помочь деньгами. Коротко, без драматургии: автор делает всё сам, из своего кармана и бесплатно, а подписки, инструменты, сервера и время на них расходуются вполне материально.")}</Text>
+            <Text style={[styles.bankName, { marginTop: 14 }]}>{t("Сбер")}</Text><Text style={styles.sheetCard}>{BANK_CARD_NUMBER}</Text>
+            <Pressable style={styles.actionPrimary} onPress={() => void copyCard()}><Text style={styles.actionPrimaryText}>{copied ? t("Номер скопирован") : t("Скопировать номер карты")}</Text></Pressable>
+            {supportNotice ? <Text style={[styles.footnote, { color: "#D9485F", marginBottom: 8 }]}>{translateMessage(supportNotice, language)}</Text> : null}
+            <Pressable style={styles.actionSecondary} onPress={() => void openSupportLink("bank", t("Не удалось открыть Сбер. Скопируйте номер карты и откройте приложение банка вручную."))}><Text style={styles.actionSecondaryText}>{t("Открыть приложение Сбер")}</Text></Pressable>
+            <Text style={styles.sbpHint}>{t("Ссылка открывает Сбербанк Онлайн, но не конкретный экран СБП. Для перевода выберите СБП вручную; автоматический перевод не выполняется.")}</Text>
+            <Text style={[styles.bankName, { marginTop: 14, marginBottom: 7 }]}>{t("Другие проекты")}</Text>
+            <Pressable style={styles.actionSecondary} onPress={() => void openSupportLink("cybercord", t("Не удалось открыть ссылку. Откройте вручную: {url}", { url: CYBERCORD_REPOSITORY_URL }))} accessibilityRole="link"><Text style={styles.actionSecondaryText}>CyberCord · GitHub</Text></Pressable>
+            <Text style={[styles.bankName, { marginTop: 14, marginBottom: 7 }]}>{t("Связаться с автором")}</Text>
+            <Pressable style={styles.actionSecondary} onPress={() => void openSupportLink("email", t("Не удалось открыть почту. Напишите автору: sociocyber1@gmail.com"))} accessibilityRole="link"><Text style={styles.actionSecondaryText}>sociocyber1@gmail.com</Text></Pressable>
+            <Pressable style={styles.actionSecondary} onPress={() => void openSupportLink("telegram", t("Не удалось открыть Telegram. Найдите автора: @sc_sinus (https://t.me/sc_sinus)"))} accessibilityRole="link"><Text style={styles.actionSecondaryText}>Telegram · @sc_sinus</Text></Pressable>
+            <Pressable onPress={() => setSupportVisible(false)} style={styles.cancel}><Text style={styles.cancelText}>{t("Закрыть")}</Text></Pressable>
           </Pressable>
         </Pressable>
       </Modal>

@@ -107,6 +107,7 @@ const config: ExpoConfig = {
   },
   plugins: [
     "expo-asset",
+    ["expo-localization", { supportedLocales: ["en", "ru"], allowDynamicLocaleChangesAndroid: true }],
     ["expo-camera", { cameraPermission: "CyberVPN использует камеру только для сканирования QR-ключа." }],
     "./plugins/withAndroidReleaseSigning",
     "expo-router",

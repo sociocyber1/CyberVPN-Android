@@ -60,4 +60,12 @@
 
 - Local proxy после primary исправления: create200/2.11s, recreate200/1.09s; issuer primary + domain api.sociocyber.site, ключ изменился. Будущие серверы отключены по default config; их включение только allowlisted server-side CYBERVPN_PROVISIONING_SERVERS.
 
-- [x] Восстановить deploy contract: Dockerfile + unauthenticated /api/health; сохранить production build input и runtime injection API key. Hosted публикация и публичный create/recreate пока ожидают завершения.
+- [x] Восстановить deploy contract: Dockerfile + unauthenticated /api/health; сохранить production build input и runtime injection API key. Hosted публикация checkpoint882e494 выполнена; публичный create/recreate HTTP200 0.87s/0.17s, primary issuer, valid URI, ключ изменился (секреты/USER_ID не сохранены).
+
+- [x] README: заменить Russian-language branding на Android VPN client; поддержка языка системы ru/en, English fallback, навигация/основные экраны/ошибки/уведомления, без изменения ключей или настроек VPN. Остальные языки — возможность расширения, не обещание готового перевода.
+- [x] Подготовить Fastlane metadata en-US/ru-RU и документированные условия будущей публикации F-Droid, честно отметить build/dependency блокеры; публикацию/подачу в каталог сейчас не выполнять.
+
+- Локализация source: expo-localization57.0.2, 18 regression checks, общие 362 passed/1 skipped; pnpm check/lint/diff-check PASS. Android уведомления default English/values-ru. Native runtime языков и VPN ещё не проверен; новый APK Release не создан.
+- F-Droid metadata и docs/f-droid.md подготовлены; выявлены конкретные GMS/MLKit/Firebase зависимости, unsigned build не проверен. Заявки/каталога/новой release публикации нет.
+
+- Исправлены две интеграционные регрессии локализации: язык не меняет identity recovery callback/one-shot low-speed monitor; bilingual smoke правильно различает CONNECTED/DISCONNECTED/RECONNECTING. Добавлены 2 recovery regression tests и English status helper coverage; общие 362 passed/1 skipped.

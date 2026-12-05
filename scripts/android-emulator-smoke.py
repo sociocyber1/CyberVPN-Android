@@ -48,6 +48,33 @@ SENSITIVE = re.compile(
 )
 BOUNDS = re.compile(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]")
 
+# Known UI-copy aliases only. Keep original text alongside each alias so privacy
+# guards continue checking the real device text, never just a normalized copy.
+ENGLISH_UI_ALIASES = {
+    "Connect VPN": CONNECT,
+    "Disconnect VPN": DISCONNECT,
+    "CONNECTED": CONNECTED,
+    "DISCONNECTED": DISCONNECTED,
+    "CONNECTING": "ПОДКЛЮЧЕНИЕ",
+    "RECONNECTING": "ВОССТАНОВЛЕНИЕ",
+    "DISCONNECTING": "ОТКЛЮЧЕНИЕ",
+    "ERROR": "ОШИБКА",
+    "Personal server": PERSONAL,
+    "Recreate key": RECREATE,
+    "Get key": "Получить ключ",
+    "Choose a server configuration": PICKER,
+    "Choose a configuration": "Выбор конфигурации",
+    "Hysteria2 tunnel is active": "Туннель Hysteria2 активен",
+    "Your personal key has been received and added to the server list.": "Персональный ключ получен и добавлен в список серверов.",
+    "Your personal key has been refreshed": NOTICE,
+    "and is available in the server list.": "и доступен в списке серверов.",
+    "Creating a replacement personal key…": "Создаём замену персонального ключа…",
+    "key saved": "ключ сохранён",
+    "Hysteria2 QR key": "QR-ключ Hysteria2",
+    "Close scanner": "Закрыть сканер",
+    "Could not": "Не удалось",
+}
+
 
 def build_probe(sdk, output):
     """CI ONLY: build a tiny SDK-only Activity, with no downloaded dependencies.
@@ -171,7 +198,16 @@ class SmokeFailure(RuntimeError):
 
 
 def values(node):
-    return [node.get(key, "") for key in ("text", "content-desc")]
+    raw = [node.get(key, "") for key in ("text", "content-desc")]
+    aliases = []
+    for text in raw:
+        normalized = text
+        for english in sorted(ENGLISH_UI_ALIASES, key=len, reverse=True):
+            russian = ENGLISH_UI_ALIASES[english]
+            normalized = normalized.replace(english, russian)
+        if normalized != text:
+            aliases.append(normalized)
+    return raw + aliases
 
 
 def labelled(node, label, contains=False):
@@ -254,6 +290,7 @@ class Smoke:
         self.traffic_probes = []
         self.consent_count = 0
         self.device_ready = False
+        self.observed_language = None
 
     def event(self, message):
         # Only static messages and script-authored checkpoint names are accepted.
@@ -519,7 +556,15 @@ class Smoke:
         self.event("Installed signed APK and launched with fresh app data.")
 
         self.phase = "initial-create"
-        self.wait(lambda root: has(root, CONNECT), "initial native Home screen", seconds=40)
+        initial = self.wait(lambda root: has(root, CONNECT), "initial native Home screen", seconds=40)
+        raw_labels = [node.get(key, "") for node in initial.iter("node") for key in ("text", "content-desc")]
+        self.observed_language = "en" if "Connect VPN" in raw_labels else "ru" if CONNECT in raw_labels else None
+        if self.observed_language is None:
+            raise SmokeFailure("Initial screen did not expose a supported localized VPN control.")
+        navigation = ("Applications", "Connections") if self.observed_language == "en" else ("Приложения", "Соединения")
+        if not all(any(label in value for value in raw_labels) for label in navigation):
+            raise SmokeFailure("Navigation language did not match the localized VPN control.")
+        self.event("Verified: supported localized VPN control and matching navigation.")
         # The explicit server-card accessibility label hides its name descendants
         # on Android. Prove key availability here, then inspect the actual picker.
         for _ in range(4):
@@ -601,6 +646,18 @@ def self_test():
     assert point(target(root, PERSONAL, True)) == (50, 30)
     disabled = ET.fromstring('<hierarchy><node clickable="true" enabled="false" bounds="[0,0][100,60]"><node text="Пересоздать ключ"/></node></hierarchy>')
     assert target(disabled, RECREATE) is None
+    english = ET.fromstring('<hierarchy><node clickable="true" enabled="true" bounds="[0,0][100,60]" content-desc="Connect VPN"/><node text="USER_ID: test · key saved"/><node text="Your personal key has been refreshed (primary) and is available in the server list."/></hierarchy>')
+    assert target(english, CONNECT) is not None
+    assert has(english, "ключ сохранён", True) and has(english, NOTICE, True)
+    assert has(english, "доступен в списке серверов.", True)
+    assert "Connect VPN" in values(next(english.iter("node")))
+    for label, expected in (("CONNECTED", CONNECTED), ("DISCONNECTED", DISCONNECTED),
+                            ("CONNECTING", "ПОДКЛЮЧЕНИЕ"), ("RECONNECTING", "ВОССТАНОВЛЕНИЕ"),
+                            ("DISCONNECTING", "ОТКЛЮЧЕНИЕ"), ("ERROR", "ОШИБКА")):
+        state = ET.fromstring('<hierarchy><node text="' + label + '"/></hierarchy>')
+        assert has(state, expected)
+        if label == "DISCONNECTED":
+            assert not has(state, CONNECTED)
     secret = 'hy2://private-auth@example.test:443/?token=supersecret'
     log = ('12-05 01:02:03.000 123 124 E AndroidRuntime: FATAL EXCEPTION ' + secret + '\n'
            '12-05 01:02:03.001 123 124 E HysteriaLog: unlabeled-credential-value\n')
@@ -658,6 +715,7 @@ def main():
             'passed': success, 'phase': smoke.phase, 'error': error,
             'duration_seconds': round(time.monotonic() - smoke.started, 1),
             'vpn_consent_count': smoke.consent_count,
+            'observed_interface_language': smoke.observed_language,
             'screenshots': smoke.screenshots, 'events': smoke.events,
             'traffic_probes': smoke.traffic_probes,
             'scope': 'Fresh UI provisioning, picker, native/OS VPN status, TLS-verified HTTPS explicitly bound to the VPN Network with bidirectional TUN byte growth before and after recreate. No speed benchmark, anonymity, DNS-leak, or key-URI comparison assertion.',

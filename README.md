@@ -1,6 +1,6 @@
 # CyberVPN for Android
 
-CyberVPN is a Russian-language Android VPN client built with Expo/React Native and a native Android `VpnService`. It uses the Hysteria2 protocol and is intended to stay small and straightforward: choose a server, approve Android's VPN prompt, and connect.
+CyberVPN is an Android VPN client built with Expo/React Native and a native Android `VpnService`. It uses the Hysteria2 protocol and is intended to stay small and straightforward: choose a server, approve Android's VPN prompt, and connect.
 
 <p align="center">
   <img src="docs/images/app-icon.png" alt="CyberVPN app icon" width="112" />
@@ -33,6 +33,10 @@ CyberVPN targets **Android 10 / API 29 or later**. The native Hysteria2 core is 
 To upgrade, install the APK from the newer release over the existing copy. If Android reports a signature conflict, do not uninstall immediately if you need the app's local settings; contact the maintainer with the exact message. Release APKs must be signed consistently for in-place upgrades, so signing-key continuity is important for future builds.
 
 ## What the app does
+
+### System language
+
+The interface follows the device's language preferences: **English and Russian** are available, with **English as the fallback** when no supported language is selected. Navigation, VPN controls, app exclusions, DNS/NoToVPN settings, dialogs and Android VPN notifications use localized text. Android 13+ also exposes the supported app languages in system settings. More translations can be added to `lib/i18n/` without changing VPN configuration, keys or saved settings. Other languages are not translated yet.
 
 ### VPN connection and server configuration
 
@@ -96,6 +100,10 @@ cd android
 
 The APK is written to `android/app/build/outputs/apk/release/app-release.apk`. A TypeScript check or web Preview does not replace a native Gradle build or a real-device VPN test.
 
+## Future F-Droid publication
+
+English/Russian store descriptions and the existing launcher icon are prepared in [`fastlane/metadata/android/`](fastlane/metadata/android/). CyberVPN has **not been submitted to F-Droid**. The current Android dependency graph includes Google ML Kit/GMS camera scanning and Firebase messaging; a free-software build variant, independent unsigned build and dependency/license checks are still needed. See the [F-Droid preparation guide](docs/f-droid.md) for concrete blockers and the later submission steps. Old Web Preview screenshots are not used as native store screenshots.
+
 ## Repository layout
 
 - `app/`, `components/`, `lib/` — Expo screens and application logic.
@@ -114,3 +122,5 @@ Connection selection/provisioning, DNS provider migration, NoToVPN and source-le
 **API check (2026-12-05):** `api.sociocyber.site` has working HTTPS. A separate test USER_ID received a key with create (HTTP 200, 2.21s), then a different key with recreate (HTTP 200, 2.57s). The future s1/s2/s3 domains had no deployed servers and failed TLS; they are not queried by default. Native provisioning uses a physical-network-bound HTTPS request so a broken TUN is not its default route; this still needs Android/Lockdown verification. Backend publication and emulator release gate are separate from this upstream API check.
 
 The repaired local proxy also returned create/recreate HTTP 200 (2.11s / 1.09s), preserving issuer `primary`; the recreated key differed. This confirms the proxy/API path, not a published backend or native APK test.
+
+**Published API check (2026-12-05):** the repaired backend was deployed from checkpoint `882e494`. Public HTTPS create/recreate both returned HTTP 200 (0.87s / 0.17s), preserved issuer `primary` / `api.sociocyber.site`, returned valid Hysteria2 keys and changed the key on recreate. Keys and test USER_ID were not retained in the evidence. Source checks after localization: 362 tests passed, 1 skipped; TypeScript and lint passed. Android runtime and APK-release checks remain separate gates.

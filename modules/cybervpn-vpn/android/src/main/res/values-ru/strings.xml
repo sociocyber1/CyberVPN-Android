@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="cybervpn_notification_title">CyberVPN</string>
+    <string name="cybervpn_notification_channel_name">Состояние VPN</string>
+    <string name="cybervpn_notification_channel_description">Статус защищённого VPN-туннеля CyberVPN</string>
+    <string name="cybervpn_notification_connecting">Подключаемся к серверу…</string>
+    <string name="cybervpn_notification_refreshing_key">Обновляем персональный ключ…</string>
+    <string name="cybervpn_notification_restoring_always_on">Восстанавливаем Always-on VPN…</string>
+    <string name="cybervpn_notification_connection_error">Ошибка подключения</string>
+    <string name="cybervpn_notification_connected">Защищённое соединение активно</string>
+    <string name="cybervpn_notification_reconnecting">Восстанавливаем соединение…</string>
+    <string name="cybervpn_notification_disconnecting">Отключаемся…</string>
+    <string name="cybervpn_notification_disconnected">VPN отключён</string>
+</resources>

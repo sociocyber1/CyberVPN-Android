@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="cybervpn_notification_title">CyberVPN</string>
+    <string name="cybervpn_notification_channel_name">VPN status</string>
+    <string name="cybervpn_notification_channel_description">Status of the secure CyberVPN tunnel</string>
+    <string name="cybervpn_notification_connecting">Connecting to the server…</string>
+    <string name="cybervpn_notification_refreshing_key">Updating your personal key…</string>
+    <string name="cybervpn_notification_restoring_always_on">Restoring Always-on VPN…</string>
+    <string name="cybervpn_notification_connection_error">Connection error</string>
+    <string name="cybervpn_notification_connected">Secure connection is active</string>
+    <string name="cybervpn_notification_reconnecting">Restoring the connection…</string>
+    <string name="cybervpn_notification_disconnecting">Disconnecting…</string>
+    <string name="cybervpn_notification_disconnected">VPN is disconnected</string>
+</resources>

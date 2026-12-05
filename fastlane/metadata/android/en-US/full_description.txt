@@ -1,0 +1,13 @@
+CyberVPN is a free Android VPN client using Hysteria2 and Android's native VPN service. Select a server, approve the system VPN request, and connect. Android 10 or later is required; the current release build configuration targets ARM devices.
+
+Use a personal key from the CyberVPN service or import your own hy2:// or hysteria2:// key from the clipboard or a QR code. You can display the saved key as a locally generated QR code. The app also refreshes a public server list and caches it for use when a refresh fails. Server availability and access conditions depend on the operators; free use of the app does not guarantee unlimited or permanently available servers.
+
+App exclusions let selected Android apps use the ordinary network outside the VPN. Save changes while disconnected and reconnect to apply them. This is not a firewall or a way to block an app's internet access. Android's "Block connections without VPN" setting is incompatible with direct access for excluded apps.
+
+Choose a public DNS preset or enter one or two custom IPv4/IPv6 resolver addresses. Ordinary DNS requests for tunneled traffic are carried inside the encrypted Hysteria2 tunnel. Reconnect after changing DNS. This is not a separate DNS-over-HTTPS or DNS-over-TLS mode.
+
+NoToVPN is an optional editable list of sites to route directly instead of through the VPN. It is off by default and accepts exact hostnames and explicit subdomain rules, up to 400 entries. Changes require disconnection and reconnection. Routing uses DNS-derived IP addresses: shared CDN addresses, cached IPs and apps with their own encrypted DNS can affect the result. It is not a strict per-domain security boundary. Direct traffic and excluded apps expose the ordinary network's public IP.
+
+The app is free to use. Voluntary donations are available through the in-app support panel; they are not required to connect. The panel provides contact options by email and Telegram and lets you copy donation details.
+
+Automatic personal-key provisioning sends a random, persistent per-install identifier to the configured CyberVPN backend and key issuer. Public-list refreshes contact GitHub; server-country lookup sends the server endpoint address to a geolocation service. Imported keys can be used without obtaining a key from the CyberVPN service, but this does not disable other service requests. VPN and DNS operators can observe information needed to provide their services. CyberVPN does not promise anonymity or hide the active VPN from Android.

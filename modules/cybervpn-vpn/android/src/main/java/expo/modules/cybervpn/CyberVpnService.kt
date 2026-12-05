@@ -147,7 +147,7 @@ class CyberVpnService : VpnService() {
           stopSelf(startId)
           return START_NOT_STICKY
         }
-        startForeground(NOTIFICATION_ID, notification("Подключаемся к серверу…"))
+        startForeground(NOTIFICATION_ID, notification(getString(R.string.cybervpn_notification_connecting)))
         saveAcceptedConfiguration(uri, identity, domains, dns)
         startTunnel(uri, domains, DnsUpstream(DnsTransport.values().first { it.wire == dns.first }, dns.second), identity)
         return START_STICKY
@@ -170,7 +170,7 @@ class CyberVpnService : VpnService() {
           VpnDnsSettings.normalize(intent.getStringExtra(EXTRA_DNS_TRANSPORT) ?: "udp", intent.getStringArrayListExtra(EXTRA_DNS_SERVERS).orEmpty())
         } catch (error: Throwable) { fail(error.message ?: "Некорректные настройки DNS"); return START_NOT_STICKY }
         val upstream = DnsUpstream(DnsTransport.values().first { it.wire == dns.first }, dns.second)
-        startForeground(NOTIFICATION_ID, notification("Обновляем персональный ключ…"))
+        startForeground(NOTIFICATION_ID, notification(getString(R.string.cybervpn_notification_refreshing_key)))
         saveAcceptedConfiguration(uri, identity, domains, dns)
         replaceTunnel(uri, domains, upstream, identity)
         return START_STICKY
@@ -356,7 +356,7 @@ class CyberVpnService : VpnService() {
         preferences.getString(KEY_DNS_TRANSPORT, "udp") ?: "udp",
         readStringList(preferences.getString(KEY_DNS_SERVERS, "[]")),
       )
-      startForeground(NOTIFICATION_ID, notification("Восстанавливаем Always-on VPN…"))
+      startForeground(NOTIFICATION_ID, notification(getString(R.string.cybervpn_notification_restoring_always_on)))
       startTunnel(uri, domains, DnsUpstream(DnsTransport.values().first { it.wire == dns.first }, dns.second), identity)
       return START_STICKY
     } catch (error: Throwable) {
@@ -615,7 +615,7 @@ class CyberVpnService : VpnService() {
       .putString(KEY_STATE, STATE_ERROR)
       .putString(KEY_ERROR, safeMessage)
       .apply()
-    updateNotification("Ошибка подключения")
+    updateNotification(getString(R.string.cybervpn_notification_connection_error))
   }
 
   private fun setState(state: String) {
@@ -625,11 +625,11 @@ class CyberVpnService : VpnService() {
       .remove(KEY_ERROR)
       .apply()
     val text = when (state) {
-      STATE_CONNECTED -> "Защищённое соединение активно"
-      STATE_RECONNECTING -> "Восстанавливаем соединение…"
-      STATE_CONNECTING -> "Подключаемся к серверу…"
-      STATE_DISCONNECTING -> "Отключаемся…"
-      else -> "VPN отключён"
+      STATE_CONNECTED -> getString(R.string.cybervpn_notification_connected)
+      STATE_RECONNECTING -> getString(R.string.cybervpn_notification_reconnecting)
+      STATE_CONNECTING -> getString(R.string.cybervpn_notification_connecting)
+      STATE_DISCONNECTING -> getString(R.string.cybervpn_notification_disconnecting)
+      else -> getString(R.string.cybervpn_notification_disconnected)
     }
     if (state != STATE_DISCONNECTED) updateNotification(text)
   }
@@ -638,9 +638,9 @@ class CyberVpnService : VpnService() {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
       val channel = NotificationChannel(
         CHANNEL_ID,
-        "Состояние VPN",
+        getString(R.string.cybervpn_notification_channel_name),
         NotificationManager.IMPORTANCE_LOW,
-      ).apply { description = "Статус защищённого VPN-туннеля CyberVPN" }
+      ).apply { description = getString(R.string.cybervpn_notification_channel_description) }
       getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
     }
   }
@@ -654,7 +654,7 @@ class CyberVpnService : VpnService() {
     }
     return builder
       .setSmallIcon(applicationInfo.icon)
-      .setContentTitle("CyberVPN")
+      .setContentTitle(getString(R.string.cybervpn_notification_title))
       .setContentText(text)
       .setOngoing(true)
       .setCategory(Notification.CATEGORY_SERVICE)

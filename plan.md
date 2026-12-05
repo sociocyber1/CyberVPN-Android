@@ -61,3 +61,7 @@ DoH/DoT/DoQ приложения, DNS cache в Android и запросы вне 
 ## Восстановление публикации backend
 
 Добавить production Dockerfile с pnpm9.12, frozen lockfile и pnpm build; runtime node dist/index.js, PORT3000, health /api/health. Platform deploy domain указывает Dockerfile и healthPath, не меняет Metro Preview или APK build.
+
+## Язык системы и будущая публикация F-Droid
+
+Описание CyberVPN — Android VPN client, не Russian-language-only. Интерфейс следует языковым предпочтениям системы: ru/en, English fallback для неподдерживаемых языков. Переводы отдельно от persisted IDs, ключей, API полей и VPN state. Android notifications используют default English/values-ru ресурсы. Подготовить Fastlane metadata en-US/ru-RU и документировать проверяемый F-Droid build/dependency статус; не подавать приложение до устранения выявленных блокеров.
