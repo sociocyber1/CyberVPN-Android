@@ -275,7 +275,8 @@ jobs:
               if not global_env or not native_build:
                   raise SystemExit('Cannot verify APK workflow build inputs; rebuild required.')
               # This single CI-only skip condition does not alter generated APK bytes.
-              block = native_build.group(1).replace("    if: ${{ inputs.reuse_build_run_id == '' }}\n", '')
+              # Split the token so Actions cannot evaluate Python's source literal.
+              block = native_build.group(1).replace("    if: $" + "{{ inputs.reuse_build_run_id == '' }}\n", '')
               return global_env.group(1), block
           if apk_build_inputs(original) != apk_build_inputs(current):
               raise SystemExit('APK workflow environment or native build inputs changed; rebuild required.')

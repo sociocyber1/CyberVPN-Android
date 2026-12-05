@@ -74,3 +74,5 @@
 
 - CI retry47496774740 / signed APK source3e1f763: API29/35 KVM PASS, Android boot/install PASS; API29 Home observed, failed at incorrect Applications selector (actual Apps); API35 initial hierarchy timeout, no FATAL/JS exception established in redacted logs. VPN/create/recreate/TUN runtime gate remains CLOSED.
 - Harness-only corrections: actual Apps selector; bounded SDK-only UiAutomation snapshot without waitForIdle, separate hierarchyprobe package to preserve running HTTPS probe; invisible nodes are not action targets. Current harness checkout records original APK source separately and refuses binary reuse when application/native/dependency inputs differ. Rebuild only ephemeral SDK probes on retry; signed native APK unchanged. Local helper/static checks PASS; actual SDK compilation and emulator result pending.
+
+- CI47497904828 stopped BEFORE APK download/emulator: GitHub Actions interpolated a literal `${{ ... }}` inside the embedded Python guard into `false`, causing a false build-input mismatch. Split that source token so it cannot be evaluated by Actions. APK application inputs remain unchanged; no VPN runtime evidence from this run.
