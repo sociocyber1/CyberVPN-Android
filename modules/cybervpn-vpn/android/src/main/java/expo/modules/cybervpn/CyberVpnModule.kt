@@ -396,7 +396,7 @@ class CyberVpnModule : Module() {
     val serverId = json.opt("serverId") as? String
     require(action == "create" || action == "recreate") { invalidBody }
     require(userId != null && Regex("[a-zA-Z0-9._-]{8,80}").matches(userId)) { invalidBody }
-    require(!json.has("serverId") || serverId in setOf("s1", "s2", "s3")) { invalidBody }
+    require(!json.has("serverId") || serverId in setOf("primary", "s1", "s2", "s3")) { invalidBody }
     // Serialize only allowlisted fields, rather than forwarding arbitrary caller JSON.
     return JSONObject().put("action", action).put("userId", userId).apply {
       if (serverId != null) put("serverId", serverId)

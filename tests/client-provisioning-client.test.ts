@@ -22,7 +22,7 @@ const CLIENT_KEY = "cybervpn_client_key_v1";
 let storage: Map<string, string>;
 let client: typeof import("../lib/client-provisioning");
 
-function response(body: unknown = { userId: USER_ID, key: KEY, serverId: "s1" }, status = 200, headers?: HeadersInit) {
+function response(body: unknown = { userId: USER_ID, key: KEY, serverId: "primary" }, status = 200, headers?: HeadersInit) {
   return new Response(JSON.stringify(body), { status, headers });
 }
 
@@ -144,22 +144,22 @@ describe("key validation and origins", () => {
 describe("client provisioning requests", () => {
   it("requests initial create, sends no provider API key, and stores provisioned origin", async () => {
     vi.mocked(fetch).mockResolvedValueOnce(response());
-    expect(await client.provisionClient("create")).toEqual({ userId: USER_ID, key: KEY, serverId: "s1" });
+    expect(await client.provisionClient("create")).toEqual({ userId: USER_ID, key: KEY, serverId: "primary" });
     const [url, init] = vi.mocked(fetch).mock.calls[0];
     expect(url).toBe("https://backend.example.test/api/vpn/client-key");
     expect(JSON.parse(init!.body as string)).toEqual({ action: "create", userId: USER_ID });
     expect(init!.headers).toEqual({ "Content-Type": "application/json" });
     expect(init!.signal).toBeInstanceOf(AbortSignal);
     expect(await client.readStoredClientKeyOrigin()).toBe("provisioned");
-    expect(await client.readStoredClientRecord()).toEqual({ key: KEY, origin: "provisioned", serverId: "s1" });
-    expect(JSON.parse(storage.get(CLIENT_KEY)!)).toEqual({ key: KEY, origin: "provisioned", serverId: "s1" });
+    expect(await client.readStoredClientRecord()).toEqual({ key: KEY, origin: "provisioned", serverId: "primary" });
+    expect(JSON.parse(storage.get(CLIENT_KEY)!)).toEqual({ key: KEY, origin: "provisioned", serverId: "primary" });
   });
 
   it("allows manual recreate directly after initial create using the same ID", async () => {
     vi.mocked(fetch).mockResolvedValueOnce(response()).mockResolvedValueOnce(response({ userId: USER_ID, key: IMPORTED, serverId: "s2" }));
     await client.provisionClient("create");
     expect(await client.provisionClient("recreate")).toEqual({ userId: USER_ID, key: IMPORTED, serverId: "s2" });
-    expect(JSON.parse(vi.mocked(fetch).mock.calls[1][1]!.body as string)).toEqual({ action: "recreate", userId: USER_ID, serverId: "s1" });
+    expect(JSON.parse(vi.mocked(fetch).mock.calls[1][1]!.body as string)).toEqual({ action: "recreate", userId: USER_ID, serverId: "primary" });
     expect(mocks.randomUUID).toHaveBeenCalledTimes(1);
     expect(await client.readStoredClientKeyOrigin()).toBe("provisioned");
     expect(await client.readStoredClientRecord()).toEqual({ key: IMPORTED, origin: "provisioned", serverId: "s2" });
@@ -202,6 +202,8 @@ describe("client provisioning requests", () => {
     ...[undefined, null, "unknown", "sociocyber", "sakuracraft", "https://evil.example.test", "__proto__", 123, {}]
       .map((serverId) => ({ userId: USER_ID, key: KEY, serverId })),
     { userId: USER_ID, key: KEY, serverId: "s1", serverDomain: "evil.example.test" },
+    { userId: USER_ID, key: KEY, serverId: "primary", serverDomain: "api-s1.sociocyber.site" },
+    { userId: USER_ID, key: KEY, serverId: "s1", serverDomain: "api.sociocyber.site" },
   ])("rejects an invalid success payload and preserves the imported key: %j", async (payload) => {
     await client.storeClientKey(IMPORTED);
     vi.mocked(fetch).mockResolvedValueOnce(response(payload));
@@ -310,7 +312,7 @@ describe("client provisioning requests", () => {
 });
 
 describe("issuer-aware client records", () => {
-  it.each(["s1", "s2", "s3"] as const)("atomically persists and restores issuer %s", async (serverId) => {
+  it.each(["primary", "s1", "s2", "s3"] as const)("atomically persists and restores issuer %s", async (serverId) => {
     await client.storeClientKey(KEY, "provisioned", serverId);
     expect(mocks.setItem).toHaveBeenCalledTimes(1);
     expect(JSON.parse(storage.get(CLIENT_KEY)!)).toEqual({ key: KEY, origin: "provisioned", serverId });
@@ -348,11 +350,11 @@ describe("issuer-aware client records", () => {
       vi.mocked(fetch).mockResolvedValueOnce(response());
       await client.provisionClient("recreate");
       expect(JSON.parse(vi.mocked(fetch).mock.calls[0][1]!.body as string)).toEqual({ action: "create", userId: USER_ID });
-      expect(await client.readStoredClientRecord()).toEqual({ key: KEY, origin: "provisioned", serverId: "s1" });
+      expect(await client.readStoredClientRecord()).toEqual({ key: KEY, origin: "provisioned", serverId: "primary" });
     },
   );
 
-  it.each(["s1", "s2", "s3"] as const)("manual recreate forwards only saved issuer %s", async (serverId) => {
+  it.each(["primary", "s1", "s2", "s3"] as const)("manual recreate forwards only saved issuer %s", async (serverId) => {
     await client.storeClientKey(KEY, "provisioned", serverId);
     vi.mocked(fetch).mockResolvedValueOnce(response({ userId: USER_ID, key: KEY, serverId }));
     await client.provisionClient("recreate");
@@ -376,6 +378,40 @@ describe("issuer-aware client records", () => {
     await vi.advanceTimersByTimeAsync(5_000);
     await client.provisionClient("recreate");
     expect(JSON.parse(vi.mocked(fetch).mock.calls[1][1]!.body as string)).toEqual({ action: "recreate", userId: USER_ID, serverId: "s3" });
+  });
+
+  it.each([
+    ["primary", "api.sociocyber.site"], ["s1", "api-s1.sociocyber.site"],
+    ["s2", "api-s2.sociocyber.site"], ["s3", "api-s3.sociocyber.site"],
+  ] as const)("accepts only the registry domain for issuer %s", async (serverId, serverDomain) => {
+    vi.mocked(fetch).mockResolvedValueOnce(response({ userId: USER_ID, key: KEY, serverId, serverDomain }));
+    expect(await client.provisionClient("create")).toEqual({ userId: USER_ID, key: KEY, serverId, serverDomain });
+    expect(await client.readStoredClientRecord()).toEqual({ key: KEY, origin: "provisioned", serverId });
+  });
+
+  it("recreates the same primary issuer after initial CREATE", async () => {
+    vi.mocked(fetch).mockResolvedValueOnce(response()).mockResolvedValueOnce(response({
+      userId: USER_ID, key: IMPORTED, serverId: "primary", serverDomain: "api.sociocyber.site",
+    }));
+    await client.provisionClient("create");
+    expect(await client.provisionClient("recreate")).toEqual({
+      userId: USER_ID, key: IMPORTED, serverId: "primary", serverDomain: "api.sociocyber.site",
+    });
+    expect(JSON.parse(vi.mocked(fetch).mock.calls[1][1]!.body as string)).toEqual({ action: "recreate", userId: USER_ID, serverId: "primary" });
+    expect(await client.readStoredClientRecord()).toEqual({ key: IMPORTED, origin: "provisioned", serverId: "primary" });
+  });
+
+  it.each(["s1", "s2", "s3"] as const)("replaces inactive issuer %s atomically with primary returned by backend", async (serverId) => {
+    vi.useFakeTimers();
+    await client.storeClientKey(KEY, "provisioned", serverId);
+    vi.mocked(fetch).mockResolvedValueOnce(response({ userId: USER_ID, key: IMPORTED, serverId: "primary", serverDomain: "api.sociocyber.site" }))
+      .mockResolvedValueOnce(response());
+    await client.provisionClient("recreate");
+    expect(JSON.parse(vi.mocked(fetch).mock.calls[0][1]!.body as string)).toEqual({ action: "recreate", userId: USER_ID, serverId });
+    expect(JSON.parse(storage.get(CLIENT_KEY)!)).toEqual({ key: IMPORTED, origin: "provisioned", serverId: "primary" });
+    await vi.advanceTimersByTimeAsync(5_000);
+    await client.provisionClient("recreate");
+    expect(JSON.parse(vi.mocked(fetch).mock.calls[1][1]!.body as string)).toEqual({ action: "recreate", userId: USER_ID, serverId: "primary" });
   });
 
   it("never surfaces backend error bodies containing credentials or URIs", async () => {

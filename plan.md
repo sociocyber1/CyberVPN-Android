@@ -53,3 +53,7 @@ DoH/DoT/DoQ приложения, DNS cache в Android и запросы вне 
 ## Уточнение 2026-12-05: независимые provisioning серверы
 
 Последовательно использовать HTTPS api-s1/api-s2/api-s3.sociocyber.site. Сохранить источник вместе с ключом. Recreate отправлять только на выдавший сервер; при его недоступности create на другом сервере, поскольку базы раздельные. Не предполагать общий account. Дополнить DNS каталог DNS.SB, DNS4EU uncensored и AdGuard, дать собственные IP DNS без transport controls. Показать приблизительную страну VPN endpoint по IP; metadata lookup не влияет на запуск VPN. Заголовок Hysteria2/AnyTLS не выдавать за реализованное AnyTLS ядро.
+
+## Уточнение активного API 2026-12-05
+
+Пользователь подтвердил, что s1/s2/s3 ещё не развёрнуты; текущий активный issuer только HTTPS api.sociocyber.site (primary). Это уточнение заменяет прежний runtime allowlist: будущие серверы не опрашивать до их явного включения. Сохранить independent-database fallback для будущей конфигурации.

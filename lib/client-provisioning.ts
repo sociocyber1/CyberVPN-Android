@@ -11,6 +11,7 @@ const RETRY_COOLDOWN_MS = 5_000;
 const MAX_KEY_LENGTH = 16_384;
 const USER_ID_PATTERN = /^[a-zA-Z0-9._-]{8,80}$/u;
 const SERVER_DOMAINS = {
+  primary: "api.sociocyber.site",
   s1: "api-s1.sociocyber.site",
   s2: "api-s2.sociocyber.site",
   s3: "api-s3.sociocyber.site",
@@ -23,7 +24,7 @@ export type ProvisionedClient = { userId: string; key: string; serverId: ClientS
 export type StoredClientKey = { key: string; origin: ClientKeyOrigin; serverId?: ClientServerId };
 
 function isServerId(value: unknown): value is ClientServerId {
-  return value === "s1" || value === "s2" || value === "s3";
+  return value === "primary" || value === "s1" || value === "s2" || value === "s3";
 }
 
 let userIdInFlight: Promise<string> | undefined;

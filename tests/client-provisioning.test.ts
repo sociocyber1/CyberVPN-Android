@@ -4,11 +4,15 @@ import { __testing, registerClientProvisioningRoutes } from "../server/_core/cli
 
 const USER_ID = "a05465a9-b634-4fa3-a76c-6f38d03dca32";
 const KEY = "hysteria2://fixture-only@example.test:443/?sni=example.test#Personal";
+const DEPLOYED_PRIMARY = "https://api.sociocyber.site";
 const PRIMARY = "https://api-s1.sociocyber.site";
 const RESERVE = "https://api-s2.sociocyber.site";
 const THIRD = "https://api-s3.sociocyber.site";
 const API_KEY = "test-only-provider-key";
-const resultFor = (serverId: "s1" | "s2" | "s3") => ({ userId: USER_ID, key: KEY, serverId, serverDomain: `api-${serverId}.sociocyber.site` });
+const resultFor = (serverId: "primary" | "s1" | "s2" | "s3") => ({
+  userId: USER_ID, key: KEY, serverId,
+  serverDomain: serverId === "primary" ? "api.sociocyber.site" : `api-${serverId}.sociocyber.site`,
+});
 const urls = () => vi.mocked(fetch).mock.calls.map(([url]) => url);
 
 function route() {
@@ -42,6 +46,8 @@ async function invoke(body?: unknown, ip?: string) {
 beforeEach(() => {
   __testing.resetState();
   vi.stubEnv("CYBERVPN_CLIENT_API_KEY", API_KEY);
+  // Future-provider scenarios are mock-only and opt into all three explicitly.
+  vi.stubEnv("CYBERVPN_PROVISIONING_SERVERS", "s1,s2,s3");
   vi.stubGlobal("fetch", vi.fn(() => Promise.reject(new Error("Unexpected provider HTTP request"))));
   vi.spyOn(console, "error").mockImplementation(() => undefined);
 });
@@ -365,6 +371,133 @@ describe("client provisioning backend route", () => {
     expect(text).not.toContain(API_KEY);
     expect(text).not.toContain(KEY);
     expect(text).not.toContain(USER_ID);
+  });
+});
+
+describe("active provisioning provider configuration", () => {
+  beforeEach(() => {
+    vi.stubEnv("CYBERVPN_PROVISIONING_SERVERS", undefined);
+  });
+
+  it.each([undefined, "", "   "])("defaults to only deployed primary for configuration %j", async (config) => {
+    vi.stubEnv("CYBERVPN_PROVISIONING_SERVERS", config);
+    vi.mocked(fetch).mockResolvedValueOnce(provider());
+    const result = await invoke();
+    expect(result.status).toBe(200);
+    expect(result.body).toEqual(resultFor("primary"));
+    expect(urls()).toEqual([`${DEPLOYED_PRIMARY}/api/create-client`]);
+    expect(JSON.parse(vi.mocked(fetch).mock.calls[0][1]!.body as string)).toEqual({ email: USER_ID, days: 0 });
+  });
+
+  it("does not contact undeployed future providers after a default-primary failure", async () => {
+    vi.mocked(fetch).mockResolvedValueOnce(provider("offline", 503));
+    expect((await invoke()).status).toBe(502);
+    expect(urls()).toEqual([`${DEPLOYED_PRIMARY}/api/create-client`]);
+  });
+
+  it("recreates an enabled primary issuer on the same database with email only", async () => {
+    vi.mocked(fetch).mockResolvedValueOnce(provider());
+    expect((await invoke({ action: "recreate", userId: USER_ID, serverId: "primary" })).body).toEqual(resultFor("primary"));
+    expect(urls()).toEqual([`${DEPLOYED_PRIMARY}/api/recreate-client`]);
+    expect(JSON.parse(vi.mocked(fetch).mock.calls[0][1]!.body as string)).toEqual({ email: USER_ID });
+  });
+
+  it.each([undefined, "s1", "s2", "s3"])("missing or inactive issuer %s creates on current primary", async (serverId) => {
+    vi.mocked(fetch).mockResolvedValueOnce(provider());
+    const result = await invoke({ action: "recreate", userId: USER_ID, ...(serverId ? { serverId } : {}) });
+    expect(result.body).toEqual(resultFor("primary"));
+    expect(urls()).toEqual([`${DEPLOYED_PRIMARY}/api/create-client`]);
+    expect(JSON.parse(vi.mocked(fetch).mock.calls[0][1]!.body as string)).toEqual({ email: USER_ID, days: 0 });
+  });
+
+  it("CREATE ignores an inactive supplied issuer and never remaps its ID", async () => {
+    vi.mocked(fetch).mockResolvedValueOnce(provider());
+    expect((await invoke({ action: "create", userId: USER_ID, serverId: "s3" })).body).toEqual(resultFor("primary"));
+    expect(urls()).toEqual([`${DEPLOYED_PRIMARY}/api/create-client`]);
+  });
+
+  it("recovers a primary CREATE conflict only on that same database", async () => {
+    vi.mocked(fetch).mockResolvedValueOnce(provider("exists", 409)).mockResolvedValueOnce(provider());
+    expect((await invoke()).body).toEqual(resultFor("primary"));
+    expect(urls()).toEqual([`${DEPLOYED_PRIMARY}/api/create-client`, `${DEPLOYED_PRIMARY}/api/recreate-client`]);
+  });
+
+  it.each(["unknown", "primary,unknown", "unknown,primary", "https://evil.example.test", "primary,https://evil.example.test",
+    "api.sociocyber.site", "sakuracraft", "PRIMARY", "__proto__", ",", "primary,", ",primary", "primary,,s1"])(
+    "fails closed with safe 503 for nonempty invalid configuration %s", async (config) => {
+      vi.stubEnv("CYBERVPN_PROVISIONING_SERVERS", config);
+      for (let i = 0; i < 5; i++) {
+        const result = await invoke();
+        expect(result.status).toBe(503);
+        expect(result.body).toEqual({ error: "Client provisioning is not configured" });
+        expect(result.headers.get("Cache-Control")).toBe("no-store");
+      }
+      expect(fetch).not.toHaveBeenCalled();
+      expect(console.error).not.toHaveBeenCalled();
+      // Invalid configuration does not consume rate limits or start a cooldown.
+      vi.stubEnv("CYBERVPN_PROVISIONING_SERVERS", "primary");
+      vi.mocked(fetch).mockResolvedValueOnce(provider());
+      expect((await invoke()).status).toBe(200);
+    },
+  );
+
+  it("preserves configured order, trims IDs, and attempts duplicate IDs only once", async () => {
+    vi.stubEnv("CYBERVPN_PROVISIONING_SERVERS", " s3, primary, s3, s1 ");
+    vi.mocked(fetch).mockResolvedValueOnce(provider("offline", 503)).mockResolvedValueOnce(provider("offline", 503))
+      .mockResolvedValueOnce(provider());
+    expect((await invoke()).body).toEqual(resultFor("s1"));
+    expect(urls()).toEqual([`${THIRD}/api/create-client`, `${DEPLOYED_PRIMARY}/api/create-client`, `${PRIMARY}/api/create-client`]);
+  });
+
+  it("tries enabled issuer first then CREATE fallbacks in configured order", async () => {
+    vi.stubEnv("CYBERVPN_PROVISIONING_SERVERS", "s3,primary,s2,s1");
+    vi.mocked(fetch).mockResolvedValueOnce(provider("offline", 503)).mockResolvedValueOnce(provider("offline", 503))
+      .mockResolvedValueOnce(provider());
+    expect((await invoke({ action: "recreate", userId: USER_ID, serverId: "primary" })).body).toEqual(resultFor("s2"));
+    expect(urls()).toEqual([`${DEPLOYED_PRIMARY}/api/recreate-client`, `${THIRD}/api/create-client`, `${RESERVE}/api/create-client`]);
+  });
+
+  it("does not recreate primary when an explicit future-provider configuration disables it", async () => {
+    vi.stubEnv("CYBERVPN_PROVISIONING_SERVERS", "s2,s1");
+    vi.mocked(fetch).mockResolvedValueOnce(provider());
+    expect((await invoke({ action: "recreate", userId: USER_ID, serverId: "primary" })).body).toEqual(resultFor("s2"));
+    expect(urls()).toEqual([`${RESERVE}/api/create-client`]);
+  });
+
+  it("bounds a stalled default-primary request to eight seconds with no future-provider fallback", async () => {
+    vi.useFakeTimers();
+    vi.mocked(fetch).mockImplementation(() => new Promise(() => undefined));
+    const pending = invoke();
+    await vi.advanceTimersByTimeAsync(8_000);
+    expect((await pending).status).toBe(502);
+    expect(urls()).toEqual([`${DEPLOYED_PRIMARY}/api/create-client`]);
+    expect(vi.mocked(fetch).mock.calls[0][1]!.signal!.aborted).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("keeps the 24-second total bound even when all four providers are explicitly enabled", async () => {
+    vi.useFakeTimers();
+    vi.stubEnv("CYBERVPN_PROVISIONING_SERVERS", "primary,s1,s2,s3");
+    vi.mocked(fetch).mockImplementation(() => new Promise(() => undefined));
+    const pending = invoke();
+    await vi.advanceTimersByTimeAsync(24_000);
+    expect((await pending).status).toBe(502);
+    expect(urls()).toEqual([`${DEPLOYED_PRIMARY}/api/create-client`, `${PRIMARY}/api/create-client`, `${RESERVE}/api/create-client`]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("caps the last provider to the remaining total budget, not a fresh eight seconds", async () => {
+    vi.useFakeTimers();
+    vi.stubEnv("CYBERVPN_PROVISIONING_SERVERS", "primary,s1,s2,s3");
+    vi.mocked(fetch).mockImplementationOnce(() => new Promise((resolve) => setTimeout(() => resolve(provider("offline", 503)), 4_000)))
+      .mockImplementation(() => new Promise(() => undefined));
+    const pending = invoke();
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(fetch).toHaveBeenCalledTimes(4);
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect((await pending).status).toBe(502);
+    expect(vi.mocked(fetch).mock.calls[3][1]!.signal!.aborted).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
   });
 });
 

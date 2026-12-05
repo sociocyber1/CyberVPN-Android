@@ -1,6 +1,9 @@
 import type { Express, Request, Response } from "express";
 
-const UPSTREAMS = [
+// Issuer IDs identify independent databases and must never be reassigned.
+// s1/s2/s3 are future providers; only primary is deployed/enabled by default.
+const PROVIDER_REGISTRY = [
+  { id: "primary", origin: "https://api.sociocyber.site" },
   { id: "s1", origin: "https://api-s1.sociocyber.site" },
   { id: "s2", origin: "https://api-s2.sociocyber.site" },
   { id: "s3", origin: "https://api-s3.sociocyber.site" },
@@ -17,9 +20,25 @@ const clientAttempts = new Map<string, number[]>();
 const ipAttempts = new Map<string, number[]>();
 const retryAfter = new Map<string, number>();
 type Action = "create" | "recreate";
-type ServerId = (typeof UPSTREAMS)[number]["id"];
+type Provider = (typeof PROVIDER_REGISTRY)[number];
+type ServerId = Provider["id"];
 type ClientResult = { userId: string; key: string; serverId: ServerId; serverDomain: string };
 const inFlight = new Map<string, { action: Action; serverId?: ServerId; promise: Promise<ClientResult> }>();
+
+function enabledProviders(): readonly Provider[] | undefined {
+  // Nonsecret, server-only, case-sensitive comma-separated registry IDs. Blank
+  // means primary; a malformed/nonallowlisted entry disables provisioning rather
+  // than silently falling back or interpreting configuration as an arbitrary URL.
+  const configured = process.env.CYBERVPN_PROVISIONING_SERVERS?.trim();
+  if (!configured) return [PROVIDER_REGISTRY[0]];
+  const providers: Provider[] = [];
+  for (const id of configured.split(",").map((value) => value.trim())) {
+    const provider = PROVIDER_REGISTRY.find((entry) => entry.id === id);
+    if (!provider) return undefined;
+    if (!providers.includes(provider)) providers.push(provider);
+  }
+  return providers;
+}
 
 function allowed(map: Map<string, number[]>, key: string, max: number, now = Date.now()): boolean {
   const recent = (map.get(key) ?? []).filter((time) => now - time < WINDOW_MS);
@@ -131,14 +150,15 @@ async function callUpstream(origin: string, action: Action, userId: string, apiK
   }
 }
 
-async function requestProviders(action: Action, userId: string, apiKey: string, serverId?: ServerId): Promise<ClientResult> {
+async function requestProviders(action: Action, userId: string, apiKey: string, enabled: readonly Provider[], serverId?: ServerId): Promise<ClientResult> {
   const failures: string[] = [];
   const expiresAt = Date.now() + TOTAL_TIMEOUT_MS;
-  // Provider databases are independent. Only the known issuer may be recreated.
-  // Missing/legacy issuer metadata always uses the normal CREATE sequence.
-  const issuer = action === "recreate" ? UPSTREAMS.find((upstream) => upstream.id === serverId) : undefined;
-  const providers = issuer ? [issuer, ...UPSTREAMS.filter((upstream) => upstream !== issuer)] : UPSTREAMS;
+  // Recreate only a known, enabled issuer. Missing/legacy/inactive issuers use
+  // CREATE on current providers; never map an old ID onto a different database.
+  const issuer = action === "recreate" ? enabled.find((upstream) => upstream.id === serverId) : undefined;
+  const providers = issuer ? [issuer, ...enabled.filter((upstream) => upstream !== issuer)] : enabled;
   for (const upstream of providers) {
+    if (Date.now() >= expiresAt) break;
     // One shared 8-second budget per provider includes any 409 recovery, so a
     // slow conflict cannot starve the next provider or extend the total budget.
     const providerExpiresAt = Math.min(expiresAt, Date.now() + UPSTREAM_TIMEOUT_MS);
@@ -180,15 +200,16 @@ export function registerClientProvisioningRoutes(app: Express) {
     const userId = req.body?.userId;
     const requestedServerId = req.body?.serverId;
     if ((action !== "create" && action !== "recreate") || typeof userId !== "string" || !/^[a-zA-Z0-9._-]{8,80}$/u.test(userId)
-      || (requestedServerId !== undefined && !UPSTREAMS.some((upstream) => upstream.id === requestedServerId))) {
+      || (requestedServerId !== undefined && !PROVIDER_REGISTRY.some((upstream) => upstream.id === requestedServerId))) {
       res.status(400).json({ error: "Invalid provisioning request" });
       return;
     }
-    // CREATE ignores a supplied issuer; it always starts at s1. No URL supplied
-    // by a client is ever used to build a provider request.
+    // CREATE ignores a supplied issuer and starts in configured provider order.
+    // No URL supplied by a client is ever used to build a provider request.
     const serverId: ServerId | undefined = action === "recreate" ? requestedServerId : undefined;
     const apiKey = process.env.CYBERVPN_CLIENT_API_KEY?.trim();
-    if (!apiKey) {
+    const providers = enabledProviders();
+    if (!apiKey || !providers) {
       res.status(503).json({ error: "Client provisioning is not configured" });
       return;
     }
@@ -208,7 +229,7 @@ export function registerClientProvisioningRoutes(app: Express) {
         cooldown(res, Math.ceil(wait / 1000));
         return;
       }
-      const promise = requestProviders(action, userId, apiKey, serverId);
+      const promise = requestProviders(action, userId, apiKey, providers, serverId);
       pending = { action, serverId, promise };
       inFlight.set(userId, pending);
       const finish = () => {

@@ -54,3 +54,8 @@
 - Новый issuer/create-fallback алгоритм и сохранение проверены mocked regression тестами; legacy upstream не используется.
 - Live новые s1/s2/s3: DNS у всех 31.76.76.228; Python HTTPS и OpenSSL независимо получили TLS alert 80 (internal error) до HTTP. Local backend create вернул JSON 502 за 6.69с. Live create/recreate и emulator release gate НЕ пройдены. Требуется исправить TLS virtual hosts на upstream, не отключать TLS verification.
 - Native provisioning привязан к non-VPN physical Network; гарантии Lockdown ещё требуют emulator/device evidence.
+
+- [ ] По последнему уточнению активировать только HTTPS api.sociocyber.site; s1/s2/s3 не опрашивать, пока серверы не созданы. Сохранить issuer primary и recreate на нём.
+- Upstream active API live check: create200/2.21s и recreate200/2.57s, валидный Hysteria2 URI и ключ изменился. TLS проходит; прежний TLS-блокер относится только к неразвёрнутым будущим доменам.
+
+- Local proxy после primary исправления: create200/2.11s, recreate200/1.09s; issuer primary + domain api.sociocyber.site, ключ изменился. Будущие серверы отключены по default config; их включение только allowlisted server-side CYBERVPN_PROVISIONING_SERVERS.
