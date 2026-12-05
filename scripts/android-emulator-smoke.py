@@ -213,7 +213,9 @@ public final class ProbeActivity extends Activity {
         # Activity or CyberVPN. Snapshot stdout stays inside Python memory.
         hierarchy_source = temp / 'HierarchyInstrumentation.java'
         hierarchy_source.write_text((Path(__file__).parent / 'android-smoke' / 'HierarchyInstrumentation.java').read_text(), encoding='utf-8')
-        hierarchy_manifest = temp / 'HierarchyManifest.xml'
+        hierarchy_manifest_dir = temp / 'hierarchy-manifest'
+        hierarchy_manifest_dir.mkdir()
+        hierarchy_manifest = hierarchy_manifest_dir / 'AndroidManifest.xml'
         hierarchy_manifest.write_text('''<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="space.manus.cybervpn.hierarchyprobe">
 <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="35"/>
 <application android:label="CyberVPN CI Hierarchy Probe" android:allowBackup="false"/>
